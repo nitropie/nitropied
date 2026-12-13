@@ -1,0 +1,17 @@
+# Cargo build output
+/target/
+
+# rustfmt backups
+**/*.rs.bk
+
+# Profiling and coverage output
+*.profraw
+*.profdata
+/perf.data*
+
+# Editor and OS files
+.idea/
+.vscode/
+*.swp
+*~
+.DS_Store
