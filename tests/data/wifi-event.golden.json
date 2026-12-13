@@ -1,0 +1,23 @@
+{
+  "schema": "nitropie.rpc-event",
+  "version": 1,
+  "topic": "wifi",
+  "snapshot": {
+    "available": false,
+    "powered": false,
+    "hardBlocked": false,
+    "interfacePath": "",
+    "interfaceName": "",
+    "state": "",
+    "scanning": false,
+    "connected": false,
+    "activeSsid": "",
+    "ipAddress": "",
+    "lastError": "",
+    "failedSsid": "",
+    "lastErrorNeedsPasswordRetry": false,
+    "errorSequence": 0,
+    "sequence": 0,
+    "networks": []
+  }
+}

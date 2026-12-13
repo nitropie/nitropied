@@ -1,0 +1,32 @@
+[package]
+name = "nitropied"
+version = "0.1.0"
+edition = "2021"
+description = "Nitropie device daemon and operator CLI"
+license = "GPL-3.0-only"
+
+[[bin]]
+name = "nitropied"
+path = "src/main.rs"
+
+[[bin]]
+name = "nitropiectl"
+path = "src/bin/nitropiectl.rs"
+
+[dependencies]
+libc = "0.2"
+roxmltree = "0.21.2"
+rusqlite = { version = "0.43", features = ["bundled"] }
+rusqlite_migration = "2.9.0"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt", "sync", "time", "macros", "net"] }
+zbus = { version = "5", default-features = false, features = ["tokio"] }
+
+[dev-dependencies]
+# The fake BlueZ service in the integration tests is a blocking D-Bus
+# connection; enabling it adds nothing to the daemon build.
+zbus = { version = "5", default-features = false, features = ["tokio", "blocking-api"] }
+
+[features]
+check-fixtures = []

@@ -1,0 +1,30 @@
+{
+  "available": true,
+  "powered": true,
+  "hardBlocked": false,
+  "interfacePath": "/fi/w1/wpa_supplicant1/Interfaces/0",
+  "interfaceName": "wlan0",
+  "state": "completed",
+  "scanning": false,
+  "connected": true,
+  "activeSsid": "Cafe",
+  "ipAddress": "192.168.1.42",
+  "lastError": "",
+  "failedSsid": "",
+  "lastErrorNeedsPasswordRetry": false,
+  "errorSequence": 0,
+  "sequence": 1,
+  "networks": [
+    {
+      "ssid": "Cafe",
+      "security": "personal",
+      "preferredKeyMgmt": "wpaPsk",
+      "visible": true,
+      "saved": true,
+      "connected": true,
+      "rssi": -54,
+      "signal": 92,
+      "pending": "none"
+    }
+  ]
+}

@@ -1,0 +1,219 @@
+.TH NITROPIED 8 "2026-12-12" "nitropied" "System Manager's Manual"
+.SH NAME
+nitropied \- Nitropie device daemon
+.SH SYNOPSIS
+.B nitropied daemon
+\fB\-\-config\-file\fR \fIPATH\fR
+[\fB\-\-session\-unit\fR \fIUNIT\fR]
+[\fB\-\-session\-uid\fR \fIUID\fR]
+[\fB\-\-session\-group\fR \fIGID\fR]
+[\fB\-\-session\-cgroup\fR \fIPATH\fR]
+.br
+.B nitropied session
+\fB\-\-config\-file\fR \fIPATH\fR
+[\fB\-\-ready\-timeout\-secs\fR \fISECONDS\fR]
+[\fB\-\-straggler\-wait\-secs\fR \fISECONDS\fR]
+[\fB\-\-backoff\-seconds\fR \fILIST\fR]
+[\fB\-\-cgroup\-procs\-file\fR \fIPATH\fR]
+.SH DESCRIPTION
+.B nitropied daemon
+runs as the user
+.B nitropied
+in
+.BR nitropied.service .
+It owns the device database in \fIR/device.db\fR, serves the live request
+surface on \fIR/nitropied.sock\fR and the runner channel on
+\fIR/nitropied-session.sock\fR, holds the Wi-Fi and Bluetooth workers, and
+makes every routing, authority and action decision.
+.PP
+.B nitropied session
+is the main process of
+.BR es-de.service ,
+running as
+.BR nitropie .
+It registers on the runner channel, prepares and migrates the selected profile,
+starts exactly one ES-DE child at a time and reports its start, readiness and
+exit to the daemon. The daemon accepts it only when its pid is the
+.B MainPID
+of the session unit, read from systemd at registration and again before every
+message that hands out a nonce or authority.
+.PP
+.B nitropie
+is in
+.B wheel
+with passwordless
+.BR sudo ,
+so a compromised session process is root-equivalent: the privilege split holds
+against ES-DE bugs and ordinary unprivileged code, not against an attacker who
+controls the session process.
+.PP
+The Unix socket accepts one framed JSON request per connection. Framing is a
+four-byte big-endian length followed by that many bytes of UTF-8 JSON.
+In-session mutations such as a passcode change or a device setting edit are
+applied while the child keeps running; real session transitions use the
+exit-42 switch-request file and restart the child.
+.SH PROTOCOL
+A connection starts with either a one-shot action or a persistent
+subscription. An
+.B subscribe
+request names one or more topics in its payload. The daemon answers once with a
+.B nitropie.rpc\-response
+whose result carries the subscribed topics and the current snapshot of each,
+and keeps the connection open.
+.PP
+Every later update is pushed as a
+.B nitropie.rpc\-event
+frame with the topic name and the snapshot document. The daemon defines the
+.B bluetooth
+and
+.B wifi
+topics; a subscription may name both and the reply then carries both
+snapshots. A subscriber that stalls, closes or exceeds the write timeout is
+dropped without affecting the other subscribers or the supervision loop.
+.SH BLUETOOTH
+.B nitropied
+owns the Bluetooth adapter. One BlueZ worker runs on a dedicated thread and
+publishes immutable snapshots to the subscribers; the frontend never opens
+.BR org.bluez
+itself. The one-shot
+.B bluetooth\-*
+actions validate the request and enqueue the command, then reply with
+\fB{"accepted": true}\fR.
+Completion and BlueZ failures appear in the next snapshot as the device's
+pending operation and the adapter's last error.
+.PP
+The chooser and onboarding children may use the hardware channel so a
+controller can be paired before login, as may a permanent profile in
+.IR R/device.db .
+The Guest profile and emulator children are refused. Root, and a
+.B nitropie
+process outside the service cgroup, keep the operator surface.
+.PP
+When a child exits, crashes or switches profile, the daemon closes the
+subscriber connections owned by that pid, stops an active discovery and closes
+pairing mode. A factory reset removes every known BlueZ device through the same
+in-process manager.
+.SH WIFI
+.B nitropied
+also owns the Wi-Fi interface. One worker reads
+.B fi.w1.wpa\-supplicant1
+on the system bus and publishes immutable snapshots on the
+.B wifi
+topic; the frontend never opens the wpa_supplicant bus objects itself. The
+snapshot document is the same wire contract in the Rust daemon and the ES-DE
+client, and the three golden fixtures are kept byte-identical by the
+.B wifi\-contract
+check.
+.PP
+The one-shot
+.B wifi\-*
+actions
+.RB ( wifi\-snapshot ,
+.BR wifi\-set\-powered ,
+.BR wifi\-start\-scan ,
+.BR wifi\-connect ,
+.BR wifi\-connect\-with\-password ,
+.BR wifi\-disconnect ,
+.BR wifi\-forget )
+validate the request and enqueue the command, then reply with
+\fB{"accepted": true}\fR. Completion and authentication failures appear in
+the next snapshot as the network's pending operation, the last error, the
+failed SSID and a retry flag.
+.PP
+A passphrase is accepted only in the payload of
+.BR wifi\-connect\-with\-password .
+The operator CLI reads it from standard input, never from an argument; the
+daemon wipes its secret buffer on send, error and drop, and never logs the
+value. A connect or forget issued while another attempt or a forget is in
+flight is ignored with one warning that names only the SSID, and the snapshot is
+left unchanged.
+.PP
+The chooser, onboarding and permanent profiles may use the Wi-Fi topic and the
+one-shot actions; the Guest profile and emulator children are refused. A
+factory reset removes every saved Wi-Fi network through the in-process Wi-Fi
+manager
+.RB ( RemoveAllNetworks
+and
+.B SaveConfig
+on each interface), with no
+.B busctl
+subprocess.
+.SH OPTIONS
+.TP
+.B \-\-config\-file \fIPATH\fR
+Profile configuration file, required by both subcommands. The units pass
+\fI/etc/nitropie/profile-config.json\fR.
+.SS Daemon
+.TP
+.B \-\-session\-unit \fIUNIT\fR
+The systemd unit whose
+.B MainPID
+may register as the runner. Default
+.BR es-de.service .
+.TP
+.B \-\-session\-uid \fIUID\fR
+The uid the session runs as.
+.TP
+.B \-\-session\-group \fIGID\fR
+The group allowed to reach the runner socket.
+.TP
+.B \-\-session\-cgroup \fIPATH\fR
+The session unit's cgroup, for example
+\fI/system.slice/es-de.service\fR. Processes inside it never reach the operator
+surface.
+.SS Session
+.TP
+.B \-\-ready\-timeout\-secs \fISECONDS\fR
+How long a child may take to acknowledge readiness. Default 60.
+.TP
+.B \-\-straggler\-wait\-secs \fISECONDS\fR
+How long to wait for the previous session to leave the service cgroup. The
+session refuses to start when this plus the ready timeout exceeds 80 seconds,
+which keeps it inside the daemon's 90-second readiness backstop.
+.TP
+.B \-\-cgroup\-procs\-file \fIPATH\fR
+Read the service pid set from \fIPATH\fR instead of the cgroup.
+.TP
+.B \-\-backoff\-seconds \fILIST\fR
+Comma-separated restart backoff.
+.SH FILES
+.TP
+.I R/device.db
+The authoritative profile and device settings database, mode 0600, owner
+nitropied:nitropied. Without it the daemon creates an empty database only when
+\fIR\fR holds none of its traces; next to its traces it refuses with status 78.
+.TP
+.I R
+\fI/var/lib/nitropie/session\fR, mode 2750, owner nitropied:nitropie-session.
+The setgid bit gives every file the daemon creates there the group
+nitropie-session.
+.TP
+.I R/nitropied.sock
+The live RPC socket, mode 0660. Only \fBroot\fR, \fBnitropied\fR and
+\fBnitropie\fR may connect. Live mutations come only from the live ES-DE child
+inside the session cgroup; the child may be the chooser, onboarding, or a
+permanent profile, and Guest is refused the hardware channel.
+.TP
+.I R/nitropied-session.sock
+The runner channel, mode 0660. One runner at a time, authenticated by
+.BR MainPID .
+.TP
+.I deps/es-de/es-core/tests/data/wifi-*.golden.json
+The Wi-Fi snapshot, event and unavailable fixtures shared with the Rust daemon
+and compared byte-for-byte by the
+.B wifi\-contract
+check.
+.TP
+.I R/device.db.v*-backup
+The verified copies written before each schema migration, mode 0600. A
+migration never overwrites an existing copy. Restoring the newest one as
+\fIR/device.db\fR recovers a lost database.
+.TP
+.I /var/lib/nitropie/runtime
+The runtime root, owned by \fBnitropie\fR: the chooser HOME, the Guest tree and
+the child's switch request.
+.SH SEE ALSO
+.BR nitropiectl (1)
+.SH EXIT STATUS
+78 indicates a configuration or preflight refusal; the service does not restart
+on that status. Other nonzero statuses are ordinary child or runtime failures.

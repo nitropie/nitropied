@@ -1,0 +1,11 @@
+{
+  "available": false,
+  "powered": false,
+  "adapterPath": "",
+  "adapterName": "",
+  "adapterAddress": "",
+  "discovering": false,
+  "lastError": "",
+  "sequence": 0,
+  "devices": []
+}

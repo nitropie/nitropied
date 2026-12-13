@@ -1,0 +1,254 @@
+use super::*;
+use crate::device::tests::raw;
+use crate::device::tests::{scratch, seed, NOW};
+use crate::domain::SCOPE_DEFAULTS;
+
+fn reset_temp_files(root: &Path) -> Vec<PathBuf> {
+    std::fs::read_dir(root)
+        .expect("read reset root")
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| {
+            let name = path
+                .file_name()
+                .map(|name| name.to_string_lossy().to_string())
+                .unwrap_or_default();
+            name.starts_with(".device.db.")
+                && (name.ends_with(".reset")
+                    || name.ends_with(".reset-wal")
+                    || name.ends_with(".reset-shm"))
+        })
+        .collect()
+}
+
+fn create_marked_for_test(path: &Path) -> PathBuf {
+    let root = path.parent().expect("root").to_path_buf();
+    Device::create(path, &[seed("Theme", "string", "old")], &[], NOW).expect("old database");
+    Device::reset_to_factory(
+        path,
+        &[seed("Theme", "string", "factory")],
+        NOW,
+        Some("factory-reset"),
+    )
+    .expect("reset database");
+    root
+}
+
+#[test]
+fn factory_reset_is_atomic_and_marked() {
+    let root = scratch("reset-atomic");
+    let path = Device::path_for(&root);
+    Device::create(&path, &[seed("Theme", "string", "old")], &[], NOW).expect("old database");
+    Device::reset_to_factory(
+        &path,
+        &[seed("Theme", "string", "factory")],
+        NOW,
+        Some("factory-reset"),
+    )
+    .expect("reset");
+    for suffix in ["-wal", "-shm"] {
+        assert!(
+            !path.with_file_name(format!("device.db{suffix}")).exists(),
+            "stale {suffix} must be gone"
+        );
+    }
+    let result = Device::reset_to_factory_with(
+        &path,
+        &[seed("Theme", "string", "factory")],
+        NOW,
+        Some("factory-reset"),
+        |step| {
+            if step == ResetStep::AfterRename {
+                Err(Refusal("injected after rename".to_string()))
+            } else {
+                Ok(())
+            }
+        },
+    );
+    assert!(result.is_err());
+    let device = Device::open(&path).expect("reopen");
+    assert_eq!(
+        device.pending_wipe().expect("post-rename marker"),
+        Some("factory-reset".to_string())
+    );
+    assert_eq!(device.user_count().expect("users"), 0);
+    assert_eq!(
+        device.settings(SCOPE_DEFAULTS).expect("defaults")[0].value_text,
+        "factory"
+    );
+    assert_eq!(
+        device.pending_wipe().expect("marker"),
+        Some("factory-reset".to_string())
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn reset_fault_boundaries_never_leave_an_unmarked_database() {
+    for injected in [
+        ResetStep::BeforeBuild,
+        ResetStep::AfterBuild,
+        ResetStep::AfterCheckpoint,
+        ResetStep::AfterUnlink,
+        ResetStep::AfterRename,
+    ] {
+        let root = scratch(&format!("reset-fault-{injected:?}"));
+        let path = Device::path_for(&root);
+        Device::create(&path, &[seed("Theme", "string", "old")], &[], NOW).expect("old database");
+        let result = Device::reset_to_factory_with(
+            &path,
+            &[seed("Theme", "string", "factory")],
+            NOW,
+            Some("factory-reset"),
+            |step| {
+                if step == injected {
+                    Err(Refusal("injected reset fault".to_string()))
+                } else {
+                    Ok(())
+                }
+            },
+        );
+        assert!(result.is_err(), "{injected:?} must fail");
+        assert!(path.exists(), "a database must always exist");
+        assert!(
+            reset_temp_files(&root).is_empty(),
+            "{injected:?} leaves no reset temp behind"
+        );
+        if matches!(injected, ResetStep::AfterUnlink | ResetStep::AfterRename) {
+            assert!(
+                !path.with_file_name("device.db-wal").exists(),
+                "{injected:?} leaves no stale -wal"
+            );
+            assert!(
+                !path.with_file_name("device.db-shm").exists(),
+                "{injected:?} leaves no stale -shm"
+            );
+        }
+        let device = Device::open(&path).expect("database opens");
+        if injected == ResetStep::AfterRename {
+            assert_eq!(device.user_count().expect("users"), 0);
+            assert_eq!(
+                device.settings(SCOPE_DEFAULTS).expect("defaults")[0].value_text,
+                "factory"
+            );
+            assert_eq!(
+                device.pending_wipe().expect("marker"),
+                Some("factory-reset".to_string())
+            );
+        } else {
+            assert_eq!(
+                device.settings(SCOPE_DEFAULTS).expect("defaults")[0].value_text,
+                "old"
+            );
+            assert_eq!(device.pending_wipe().expect("marker"), None);
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[test]
+fn stale_wal_and_shm_are_never_applied() {
+    let root = scratch("reset-stale-journal");
+    let path = Device::path_for(&root);
+    Device::create(&path, &[seed("Theme", "string", "old")], &[], NOW).expect("old database");
+    let wal = path.with_file_name("device.db-wal");
+    let shm = path.with_file_name("device.db-shm");
+    let reset = Device::reset_to_factory_with(
+        &path,
+        &[seed("Theme", "string", "factory")],
+        NOW,
+        Some("factory-reset"),
+        |step| {
+            if step == ResetStep::AfterCheckpoint {
+                std::fs::write(&wal, b"stale wal for the old database")
+                    .map_err(|err| Refusal(format!("cannot plant wal: {err}")))?;
+                std::fs::write(&shm, b"stale shm for the old database")
+                    .map_err(|err| Refusal(format!("cannot plant shm: {err}")))?;
+            }
+            Ok(())
+        },
+    );
+    reset.expect("reset removes the planted journals");
+    assert!(!wal.exists(), "stale -wal must be unlinked");
+    assert!(!shm.exists(), "stale -shm must be unlinked");
+    let connection = raw(&path);
+    let integrity: String = connection
+        .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+        .expect("integrity");
+    assert_eq!(integrity, "ok");
+    drop(connection);
+    let device = Device::open(&path).expect("reopen");
+    assert_eq!(
+        device.settings(SCOPE_DEFAULTS).expect("defaults")[0].value_text,
+        "factory"
+    );
+    assert_eq!(
+        device.pending_wipe().expect("marker"),
+        Some("factory-reset".to_string())
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn stale_reset_temp_files_are_removed_by_the_next_reset() {
+    let root = scratch("reset-stale-temp");
+    let path = Device::path_for(&root);
+    Device::create(&path, &[seed("Theme", "string", "old")], &[], NOW).expect("old database");
+    for suffix in ["reset", "reset-wal", "reset-shm"] {
+        std::fs::write(root.join(format!(".device.db.deadbeef.{suffix}")), b"stale")
+            .expect("stale temp");
+    }
+    assert_eq!(reset_temp_files(&root).len(), 3);
+    Device::reset_to_factory(
+        &path,
+        &[seed("Theme", "string", "factory")],
+        NOW,
+        Some("factory-reset"),
+    )
+    .expect("reset");
+    assert!(reset_temp_files(&root).is_empty());
+    let device = Device::open(&path).expect("reopen");
+    assert_eq!(
+        device.pending_wipe().expect("marker"),
+        Some("factory-reset".to_string())
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn pending_wipe_is_read_from_the_database_every_call() {
+    let root = scratch("marker-fresh-read");
+    let path = Device::path_for(&root);
+    create_marked_for_test(&path);
+    let reader = Device::open(&path).expect("reader");
+    assert_eq!(
+        reader.pending_wipe().expect("first read"),
+        Some("factory-reset".to_string())
+    );
+    let writer = raw(&path);
+    writer
+        .execute(
+            "DELETE FROM device_state WHERE key = ?1",
+            params![PENDING_WIPE_KEY],
+        )
+        .expect("clear through second connection");
+    assert_eq!(reader.pending_wipe().expect("second read"), None);
+    writer
+        .execute(
+            "INSERT INTO device_state (key, value_text) VALUES (?1, 'again')",
+            params![PENDING_WIPE_KEY],
+        )
+        .expect("set through second connection");
+    assert_eq!(
+        reader.pending_wipe().expect("third read"),
+        Some("again".to_string())
+    );
+    writer
+        .execute(
+            "DELETE FROM device_state WHERE key = ?1",
+            params![PENDING_WIPE_KEY],
+        )
+        .expect("clear again");
+    assert_eq!(reader.pending_wipe().expect("fourth read"), None);
+    let _ = std::fs::remove_dir_all(&root);
+}

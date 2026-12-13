@@ -1,0 +1,68 @@
+{
+  "apiVersion": "nitropie.sh/v1alpha1",
+  "kind": "ProfileConfig",
+  "metadata": {
+    "name": "amalthea"
+  },
+  "spec": {
+    "libraryRoot": "/var/lib/nitropie/library",
+    "profilesRoot": "/var/lib/nitropie/profiles",
+    "sessionRoot": "/var/lib/nitropie/session",
+    "backupRoot": "/var/lib/nitropie/backups",
+    "exec": [
+      "/opt/nitropie/launcher"
+    ],
+    "mediaRoot": "/var/lib/nitropie/library/media",
+    "romsRoot": "/var/lib/nitropie/library/roms",
+    "settingsPolicy": [
+      {
+        "name": "UIMode",
+        "type": "string",
+        "value": "kid"
+      },
+      {
+        "name": "ShowQuitMenu",
+        "type": "bool",
+        "value": "false"
+      }
+    ],
+    "seedDefaults": [
+      {
+        "name": "UIMode",
+        "type": "string",
+        "value": "full"
+      },
+      {
+        "name": "Theme",
+        "type": "string",
+        "value": "linear"
+      },
+      {
+        "name": "ROMDirectory",
+        "type": "string",
+        "value": "/tmp/ignored"
+      },
+      {
+        "name": "ThemeVariant",
+        "type": "string",
+        "value": "grid"
+      }
+    ],
+    "templates": [
+      {
+        "source": "/opt/nitropie/es-de-systems.xml",
+        "root": "appdata",
+        "path": "custom_systems/es_systems.xml",
+        "mode": 420
+      },
+      {
+        "source": "/opt/nitropie/retroarch.cfg",
+        "root": "xdgConfigHome",
+        "path": "retroarch/retroarch.cfg",
+        "mode": 420,
+        "copy": true
+      }
+    ],
+    "migratorExec": "/opt/nitropie/migrator/bin/es-de-migration"
+  }
+}

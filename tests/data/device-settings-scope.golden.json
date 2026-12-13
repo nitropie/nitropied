@@ -1,0 +1,23 @@
+{
+  "scope": "global_privileged",
+  "settings": [
+    {
+      "name": "AllowSelfSignup",
+      "type": "bool",
+      "value": "true",
+      "enforced": false
+    },
+    {
+      "name": "EnableGuestProfile",
+      "type": "bool",
+      "value": "true",
+      "enforced": false
+    },
+    {
+      "name": "GuestRequirePasscode",
+      "type": "bool",
+      "value": "true",
+      "enforced": false
+    }
+  ]
+}

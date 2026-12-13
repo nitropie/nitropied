@@ -1,0 +1,181 @@
+.TH NITROPIECTL 1 "2026-12-09" "nitropiectl" "User Commands"
+.SH NAME
+nitropiectl \- manage profiles, Bluetooth and Wi-Fi on a running nitropied
+.SH SYNOPSIS
+.B nitropiectl
+[\fIOPTIONS\fR] \fBstatus\fR
+.br
+.B nitropiectl
+[\fIOPTIONS\fR] \fBprofile list\fR [\fB\-\-name\fR \fIQUERY\fR]
+.br
+.B nitropiectl
+[\fIOPTIONS\fR] \fBprofile password reset\fR \fIUUID\fR
+.br
+.B nitropiectl
+[\fIOPTIONS\fR] \fBbluetooth status\fR
+.br
+.B nitropiectl
+[\fIOPTIONS\fR] \fBbluetooth power\fR \fBon|off\fR
+.br
+.B nitropiectl
+[\fIOPTIONS\fR] \fBbluetooth scan\fR \fBstart|stop\fR
+.br
+.B nitropiectl
+[\fIOPTIONS\fR] \fBbluetooth pair\fR \fIPATH_OR_ADDRESS\fR
+.br
+.B nitropiectl
+[\fIOPTIONS\fR] \fBbluetooth connect\fR \fIPATH_OR_ADDRESS\fR
+.br
+.B nitropiectl
+[\fIOPTIONS\fR] \fBbluetooth disconnect\fR \fIPATH_OR_ADDRESS\fR
+.br
+.B nitropiectl
+[\fIOPTIONS\fR] \fBbluetooth forget\fR \fIPATH_OR_ADDRESS\fR
+.br
+.B nitropiectl
+[\fIOPTIONS\fR] \fBwifi status\fR
+.br
+.B nitropiectl
+[\fIOPTIONS\fR] \fBwifi power\fR \fBon|off\fR
+.br
+.B nitropiectl
+[\fIOPTIONS\fR] \fBwifi scan\fR
+.br
+.B nitropiectl
+[\fIOPTIONS\fR] \fBwifi connect\fR \fISSID\fR [\fB\-\-passphrase\-stdin\fR]
+.br
+.B nitropiectl
+[\fIOPTIONS\fR] \fBwifi disconnect\fR
+.br
+.B nitropiectl
+[\fIOPTIONS\fR] \fBwifi forget\fR \fISSID\fR
+.SH DESCRIPTION
+.B nitropiectl
+is a strict client of the \fBnitropied\fR Unix socket. It never opens the device
+database or the session files itself, so it only works while the daemon is
+running.
+.SH COMMANDS
+.TP
+.B status
+Show whether a live session child is running. In JSON format the result is
+printed as a \fBlive\fR boolean with the live pid and source when present.
+.TP
+.B profile list [\-\-name \fIQUERY\fR]
+List the profiles in database order. \fIQUERY\fR is a case-insensitive
+substring of the display name; an empty value lists every profile. The output
+contains the id, display name, role, the login, kiosk and must-set flags, and
+whether a passcode exists. Hashes are never printed.
+.TP
+.B profile password reset \fIUUID\fR
+Clear one profile's passcode. The target must be a canonical UUIDv4; a display
+name is rejected. The command returns the committed profile row.
+.TP
+.B bluetooth status
+Show the adapter (path, power, discovering, name and address) and the known
+devices with their address, kind, pairing, trust, connection, battery, signal
+and pending operation. \fBbluetooth list\fR is an alias. In JSON format the
+complete \fBbluetooth-snapshot\fR payload is printed.
+.TP
+.B bluetooth power \fBon|off\fR
+Set the adapter's powered property.
+.TP
+.B bluetooth scan \fBstart|stop\fR
+Start or stop discovery. Starting installs the fixed discovery filter
+(\fBTransport=auto\fR, \fBDuplicateData=false\fR) before the scan begins.
+.TP
+.B bluetooth pair \fIPATH_OR_ADDRESS\fR
+Pair a device. The adapter is made pairable for the operation, discovery is
+stopped, the device is marked trusted and the daemon's pairing agent confirms
+the request. A failed pair is reported before the created device object is
+removed again.
+.TP
+.B bluetooth connect \fIPATH_OR_ADDRESS\fR
+Stop discovery when needed and connect the device.
+.TP
+.B bluetooth disconnect \fIPATH_OR_ADDRESS\fR
+Disconnect the device.
+.TP
+.B bluetooth forget \fIPATH_OR_ADDRESS\fR
+Remove the device from BlueZ.
+.TP
+.B wifi status
+Show the Wi-Fi interface, power, hard block, wpa_supplicant state, active
+network, IPv4 address and the known networks with their security, key
+management, visibility, saved and connected flags, signal and pending
+operation. \fBwifi list\fR is an alias. In JSON format the complete
+\fBwifi-snapshot\fR payload is printed.
+.TP
+.B wifi power \fBon|off\fR
+Power the Wi-Fi radio on or off. Unblocking the radio lets the daemon start
+the automatic scan for the returning interface.
+.TP
+.B wifi scan
+Ask wpa_supplicant for a new scan and return as soon as the request is
+accepted.
+.TP
+.B wifi connect \fISSID\fR
+Connect to a network. A saved network is selected as it is and never gains a
+duplicate block. An unsaved open network is added without a credential.
+.TP
+.B wifi connect \fISSID\fR \-\-passphrase\-stdin
+Read one passphrase line from standard input, add the network with that
+credential and connect. The trailing carriage return and line feed are
+removed. The passphrase is only accepted on standard input: there is no
+argument form. It is never echoed and never appears in an error message.
+.TP
+.B wifi disconnect
+Disconnect the current network.
+.TP
+.B wifi forget \fISSID\fR
+Remove every saved block of the network and persist the configuration.
+.SH BLUETOOTH TARGETS
+Device commands accept either a canonical BlueZ object path such as
+\fI/org/bluez/hci0/dev_AA\fR or a MAC address such as \fIAA:BB:CC:DD:EE:FF\fR.
+Addresses are case-insensitive. When an address is given, \fBnitropiectl\fR
+first queries \fBbluetooth-snapshot\fR and sends the canonical \fIdevicePath\fR
+of the unique matching device. An address that matches no device or more than
+one device (for example the same device seen by two adapters) is refused with
+exit code 2 and no action is sent.
+.SH WIFI NETWORKS
+An SSID is 1 to 32 UTF-8 bytes. An empty SSID or one longer than 32 bytes is
+refused with exit code 2 before any request is sent. A passphrase is 8 to 63
+printable ASCII characters or 64 hexadecimal digits. An empty passphrase, a
+too-short passphrase and an invalid passphrase are refused with exit code 2
+without sending the credential to the daemon.
+.SH OPTIONS
+.TP
+.B \-\-name \fIQUERY\fR
+Case-insensitive display-name substring for \fBprofile list\fR.
+.TP
+.B \-\-format \fIjson|table\fR, \fB\-F\fR \fIjson|table\fR
+Output format. A human table is the default on an interactive terminal and JSON
+is the default otherwise. The option applies to every command, including
+\fBbluetooth status\fR, \fBwifi status\fR and the device and Wi-Fi actions;
+actions print \fIaccepted\fR in table format and the daemon's result object in
+JSON format.
+.TP
+.B \-\-passphrase\-stdin
+Read the Wi-Fi passphrase from standard input. Only valid for
+\fBwifi connect\fR. The passphrase cannot be passed as a command-line argument.
+.TP
+.B \-\-socket \fIPATH\fR
+Daemon socket. Defaults to \fIR/nitropied.sock\fR, derived from the profile
+configuration.
+.TP
+.B \-\-config\-file \fIPATH\fR
+Profile configuration file used to locate the session root. Defaults to
+\fI/etc/nitropie/profile-config.json\fR.
+.SH EXIT STATUS
+.TP
+.B 0
+Success.
+.TP
+.B 1
+The daemon is unavailable or an I/O error occurred, including a failure to read
+the passphrase from standard input.
+.TP
+.B 2
+The daemon refused the request, the Bluetooth target was unknown or ambiguous,
+the Wi-Fi SSID or passphrase was invalid, or the command line was invalid.
+.SH SEE ALSO
+.BR nitropied (8)

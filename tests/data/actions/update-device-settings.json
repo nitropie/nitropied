@@ -1,0 +1,1 @@
+{"action":"update-device-settings","requestId":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","schema":"nitropie.session-request","scope":"global_unprivileged","sessionNonce":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","settings":[{"name":"DisplayBrightness","type":"int","value":"50"}],"sourceProfileId":"22222222-2222-4222-8222-222222222222","summary":"Adjust display","version":1}

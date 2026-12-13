@@ -1,0 +1,52 @@
+{
+  "schema": "nitropie.passcode-vectors",
+  "version": 1,
+  "format": "pbkdf2_sha256$100000$<base64_salt>$<base64_dk>",
+  "note": "Generated with Python hashlib.pbkdf2_hmac('sha256', ...); shared with deps/es-de. The guest-konami vector is the factory default Guest passcode (Konami code uuddlrlrba -> 1122343465) with the fixed 16-byte factory salt.",
+  "vectors": [
+    {
+      "name": "password-salt-1-32",
+      "passcode": "password",
+      "saltB64": "c2FsdA==",
+      "iterations": 1,
+      "derivedKeyB64": "Eg+2z/z4syxD5yJSVsT4N6hlSMkszDVICAWYfLcL4Xs="
+    },
+    {
+      "name": "password-salt-2-32",
+      "passcode": "password",
+      "saltB64": "c2FsdA==",
+      "iterations": 2,
+      "derivedKeyB64": "rk0Mla9rRtMtCt/5KPBt0CowP47zwlHf1uLYWpVHTEM="
+    },
+    {
+      "name": "password-salt-4096-32",
+      "passcode": "password",
+      "saltB64": "c2FsdA==",
+      "iterations": 4096,
+      "derivedKeyB64": "xeR41ZKIyEGqUw22hFxMjZYok6ABzk4RpJY4c6qYE0o="
+    },
+    {
+      "name": "password-salt-1-64",
+      "passcode": "password",
+      "saltB64": "c2FsdA==",
+      "iterations": 1,
+      "derivedKeyB64": "Eg+2z/z4syxD5yJSVsT4N6hlSMkszDVICAWYfLcL4XtNvzovPa0zdyZLt7joMw1O/HRRQYYX2r72g3NTYc3BjA=="
+    },
+    {
+      "name": "guest-konami",
+      "passcode": "1122343465",
+      "saltB64": "bml0cm9waWUtZ3Vlc3QhIQ==",
+      "iterations": 100000,
+      "derivedKeyB64": "vgeEZrijjImmSsUW8YVJFbBxgKuEfcnHmDejk1s0rpQ=",
+      "stored": "pbkdf2_sha256$100000$bml0cm9waWUtZ3Vlc3QhIQ==$vgeEZrijjImmSsUW8YVJFbBxgKuEfcnHmDejk1s0rpQ="
+    },
+    {
+      "name": "user-000000",
+      "passcode": "000000",
+      "saltB64": "MDEyMzQ1Njc4OWFiY2RlZg==",
+      "iterations": 100000,
+      "derivedKeyB64": "ZvY2g3BT4Rs2j8QIg274jQD+LnFlIp5h6UMZSXGwMCI=",
+      "stored": "pbkdf2_sha256$100000$MDEyMzQ1Njc4OWFiY2RlZg==$ZvY2g3BT4Rs2j8QIg274jQD+LnFlIp5h6UMZSXGwMCI="
+    }
+  ]
+}
