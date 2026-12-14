@@ -5,7 +5,7 @@ use crate::error::Refusal;
 
 /// The systemd MainPID lookup. The real implementation talks to the system bus;
 /// tests inject scripted results.
-pub(crate) trait MainPidSource {
+pub(crate) trait MainPidSource: Send {
     fn main_pid(&self, unit: &str) -> Result<i32, Refusal>;
 }
 

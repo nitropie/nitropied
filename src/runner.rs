@@ -14,6 +14,9 @@ use std::os::unix::fs::FileTypeExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+mod lookup;
+use self::lookup::{Awaiting, InFlightLookup};
+
 pub const RUNNER_SOCKET_FILE: &str = "nitropied-session.sock";
 pub const RUNNER_REQUEST_SCHEMA: &str = "nitropie.runner-request";
 pub const RUNNER_RESPONSE_SCHEMA: &str = "nitropie.runner-response";
@@ -129,6 +132,7 @@ impl PeerCredSource for SystemPeerCred {
 /// provides it, an exited process is refused even if the pid was recycled.
 struct RegisteredRunner {
     fd: i32,
+    generation: u64,
     cred: PeerCred,
     pidfd: Option<i32>,
     buffer: Vec<u8>,
@@ -136,6 +140,7 @@ struct RegisteredRunner {
 
 struct PendingRunner {
     fd: i32,
+    generation: u64,
     buffer: Vec<u8>,
     deadline: Instant,
     cred: PeerCred,
@@ -172,7 +177,6 @@ pub struct RunnerServer {
     path: PathBuf,
     unit: String,
     trust: SessionTrust,
-    main_pid: Box<dyn MainPidSource>,
     facts: Box<dyn ProcFacts>,
     creds: Box<dyn PeerCredSource>,
     pidfd: Box<dyn PidfdSource>,
@@ -181,7 +185,10 @@ pub struct RunnerServer {
     read_timeout: Duration,
     cooldown_until: Option<Instant>,
     failed_attempts: u64,
-    lookup_in_flight: bool,
+    next_generation: u64,
+    lookup: Option<InFlightLookup>,
+    worker_busy: bool,
+    worker: lookup::LookupWorker,
 }
 
 pub struct RunnerSlots {
@@ -189,6 +196,7 @@ pub struct RunnerSlots {
     pub pending: Vec<(i32, usize)>,
     pub registered: Option<(i32, usize)>,
     pub pidfd: Option<usize>,
+    pub completion: usize,
 }
 
 #[derive(Deserialize)]
@@ -279,6 +287,7 @@ impl RunnerResponse {
 
 /// Authenticates one peer against the whole trust chain. Any failure is a
 /// refusal, including an unreadable cgroup or PPid and a missing MainPID.
+#[cfg(test)]
 pub(crate) fn authenticate_runner(
     cred: &PeerCred,
     trust: &SessionTrust,
@@ -286,12 +295,21 @@ pub(crate) fn authenticate_runner(
     main_pid: &dyn MainPidSource,
     facts: &dyn ProcFacts,
 ) -> Result<i32, Refusal> {
-    if cred.uid != trust.session_uid {
-        return Err(Refusal(
-            "the runner peer uid is not the session user".to_string(),
-        ));
-    }
-    let main = main_pid.main_pid(unit)?;
+    check_peer_uid(cred, trust)?;
+    let main = main_pid.main_pid(unit);
+    authenticate_with_main(cred, trust, main, facts)
+}
+
+/// Finishes the trust chain once the worker returned the unit's MainPID. The
+/// /proc checks stay in the loop, right before the caller acts on the result.
+fn authenticate_with_main(
+    cred: &PeerCred,
+    trust: &SessionTrust,
+    main: Result<i32, Refusal>,
+    facts: &dyn ProcFacts,
+) -> Result<i32, Refusal> {
+    check_peer_uid(cred, trust)?;
+    let main = main?;
     if main == 0 {
         return Err(Refusal("the session unit has no MainPID".to_string()));
     }
@@ -317,6 +335,15 @@ pub(crate) fn authenticate_runner(
         ));
     }
     Ok(main)
+}
+
+fn check_peer_uid(cred: &PeerCred, trust: &SessionTrust) -> Result<(), Refusal> {
+    if cred.uid != trust.session_uid {
+        return Err(Refusal(
+            "the runner peer uid is not the session user".to_string(),
+        ));
+    }
+    Ok(())
 }
 
 pub fn validate_session_unit(unit: &str) -> Result<(), Refusal> {
@@ -390,6 +417,7 @@ impl RunnerServer {
                 )))
             }
         }
+        let worker = lookup::LookupWorker::spawn(main_pid)?;
         let listener = sys::listen_unix(&path, 0o660, owner.0, owner.1)
             .map_err(|err| Refusal(format!("cannot bind the runner socket: {err}")))?;
         Ok(Self {
@@ -397,7 +425,6 @@ impl RunnerServer {
             path,
             unit: unit.to_string(),
             trust: trust.clone(),
-            main_pid,
             facts,
             creds,
             pidfd,
@@ -406,7 +433,10 @@ impl RunnerServer {
             read_timeout,
             cooldown_until: None,
             failed_attempts: 0,
-            lookup_in_flight: false,
+            next_generation: 0,
+            lookup: None,
+            worker_busy: false,
+            worker,
         })
     }
 
@@ -427,6 +457,21 @@ impl RunnerServer {
         self.cooldown_until = Some(until);
     }
 
+    #[cfg(test)]
+    fn lookup_pending(&self) -> bool {
+        self.lookup.is_some()
+    }
+
+    #[cfg(test)]
+    fn worker_idle(&self) -> bool {
+        !self.worker_busy
+    }
+
+    #[cfg(test)]
+    fn pending_fds(&self) -> Vec<i32> {
+        self.pending.iter().map(|entry| entry.fd).collect()
+    }
+
     pub fn append_poll(&self, fds: &mut Vec<libc::pollfd>) -> RunnerSlots {
         fds.push(libc::pollfd {
             fd: self.listener,
@@ -434,23 +479,32 @@ impl RunnerServer {
             revents: 0,
         });
         let listener = Some(fds.len() - 1);
-        let mut pending = Vec::with_capacity(self.pending.len());
-        for connection in &self.pending {
-            fds.push(libc::pollfd {
-                fd: connection.fd,
-                events: libc::POLLIN,
-                revents: 0,
-            });
-            pending.push((connection.fd, fds.len() - 1));
-        }
-        let registered = self.registered.as_ref().map(|connection| {
-            fds.push(libc::pollfd {
-                fd: connection.fd,
-                events: libc::POLLIN,
-                revents: 0,
-            });
-            (connection.fd, fds.len() - 1)
+        fds.push(libc::pollfd {
+            fd: self.worker.completion_fd(),
+            events: libc::POLLIN,
+            revents: 0,
         });
+        let completion = fds.len() - 1;
+        let mut pending = Vec::with_capacity(self.pending.len());
+        let mut registered: Option<(i32, usize)> = None;
+        if self.lookup.is_none() {
+            for connection in &self.pending {
+                fds.push(libc::pollfd {
+                    fd: connection.fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                });
+                pending.push((connection.fd, fds.len() - 1));
+            }
+            registered = self.registered.as_ref().map(|connection| {
+                fds.push(libc::pollfd {
+                    fd: connection.fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                });
+                (connection.fd, fds.len() - 1)
+            });
+        }
         let pidfd = self
             .registered
             .as_ref()
@@ -468,6 +522,7 @@ impl RunnerServer {
             pending,
             registered,
             pidfd,
+            completion,
         }
     }
 
@@ -484,12 +539,21 @@ impl RunnerServer {
                 return;
             }
         }
+        if fds[slots.completion].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
+            self.worker.drain_pipe();
+        }
+        self.complete_lookups(now, host);
         if let Some((fd, slot)) = slots.registered {
-            if fds[slot].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
+            if self.lookup.is_none()
+                && fds[slot].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0
+            {
                 self.read_registered(fd, now, host);
             }
         }
         for (fd, slot) in &slots.pending {
+            if self.lookup.is_some() {
+                break;
+            }
             if fds[*slot].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
                 self.read_pending(*fd, now);
             }
@@ -500,6 +564,7 @@ impl RunnerServer {
             }
         }
         self.expire(now);
+        self.expire_lookup(now, host);
         if let Some(deadline) = host.next_deadline() {
             if now >= deadline {
                 host.deadline_expired(now);
@@ -508,13 +573,30 @@ impl RunnerServer {
         }
     }
 
-    pub(crate) fn poll_timeout(host: &dyn RunnerHost, now: Instant, cap: Duration) -> Duration {
+    pub(crate) fn host_timeout(host: &dyn RunnerHost, now: Instant, cap: Duration) -> Duration {
         match host.next_deadline() {
             Some(deadline) => deadline
                 .saturating_duration_since(now)
                 .min(cap)
                 .max(Duration::from_millis(1)),
             None => cap,
+        }
+    }
+
+    pub(crate) fn poll_timeout(
+        &self,
+        host: &dyn RunnerHost,
+        now: Instant,
+        cap: Duration,
+    ) -> Duration {
+        let host_cap = Self::host_timeout(host, now, cap);
+        match self.lookup.as_ref() {
+            Some(lookup) => lookup
+                .deadline
+                .saturating_duration_since(now)
+                .min(host_cap)
+                .max(Duration::from_millis(1)),
+            None => host_cap,
         }
     }
 
@@ -543,8 +625,10 @@ impl RunnerServer {
                         sys::close(fd);
                         continue;
                     }
+                    self.next_generation = self.next_generation.wrapping_add(1);
                     self.pending.push(PendingRunner {
                         fd,
+                        generation: self.next_generation,
                         buffer: Vec::new(),
                         deadline: now + self.read_timeout,
                         cred,
@@ -609,96 +693,28 @@ impl RunnerServer {
             self.reply_pending_at(index, &response, now);
             return;
         }
-        let cred = self.pending[index].cred;
+        let generation = self.pending[index].generation;
+        let request_id = request.request_id;
         if self.lookup_cooldown_active(now) {
             self.reply_pending_at(
                 index,
                 &RunnerResponse::refused(
-                    &request.request_id,
+                    &request_id,
                     "runner authentication is cooling down; try again",
                 ),
                 now,
             );
             return;
         }
-        if let Err(err) = self.lookup_authentication(&cred) {
-            self.failed_attempts += 1;
-            self.cooldown_until = Some(now + LOOKUP_COOLDOWN);
-            log_refused("register", err, Some(&cred));
-            self.reply_pending_at(
-                index,
-                &RunnerResponse::refused(&request.request_id, "runner authentication failed"),
-                now,
-            );
-            return;
+        if let Err(err) = self.begin_lookup(
+            generation,
+            Awaiting::Register {
+                request_id: request_id.clone(),
+            },
+            now,
+        ) {
+            self.fail_register(index, &request_id, err, now);
         }
-        self.cooldown_until = None;
-        let pidfd = self.pidfd.open(cred.pid);
-        if let Some(pidfd) = pidfd {
-            if !pidfd_alive(pidfd) {
-                sys::close(pidfd);
-                self.reply_pending_at(
-                    index,
-                    &RunnerResponse::refused(&request.request_id, "the runner process exited"),
-                    now,
-                );
-                return;
-            }
-        }
-        let response = RunnerResponse::ok(
-            &request.request_id,
-            json!({"registered": true, "sessionUnit": self.unit}),
-        );
-        let Some(body) = encode_response(&response) else {
-            self.close_pending_at(index);
-            return;
-        };
-        if !write_frame(fd, &body, now) {
-            self.close_pending_at(index);
-            return;
-        }
-        let pending = self.pending.remove(index);
-        crate::events::log_event(
-            "runner-registered",
-            json!({"pid": pending.cred.pid, "uid": pending.cred.uid}),
-        );
-        self.registered = Some(RegisteredRunner {
-            fd: pending.fd,
-            cred: pending.cred,
-            pidfd,
-            buffer: Vec::new(),
-        });
-    }
-
-    fn recheck_authority(
-        &mut self,
-        request_id: &str,
-        cred: &PeerCred,
-        now: Instant,
-        host: &mut dyn RunnerHost,
-    ) -> bool {
-        if let Some(pidfd) = self.registered.as_ref().and_then(|entry| entry.pidfd) {
-            if !pidfd_alive(pidfd) {
-                self.reply_registered(
-                    &RunnerResponse::refused(request_id, "the runner process exited"),
-                    now,
-                );
-                self.close_registered(host);
-                return false;
-            }
-        }
-        if let Err(err) = self.lookup_authentication(cred) {
-            self.failed_attempts += 1;
-            self.cooldown_until = Some(now + LOOKUP_COOLDOWN);
-            log_refused("authority", err, Some(cred));
-            self.reply_registered(
-                &RunnerResponse::refused(request_id, "runner authentication failed"),
-                now,
-            );
-            self.close_registered(host);
-            return false;
-        }
-        true
     }
 
     fn read_registered(&mut self, fd: i32, now: Instant, host: &mut dyn RunnerHost) {
@@ -712,8 +728,8 @@ impl RunnerServer {
         let Some(body) = take_frame(&mut registered.buffer) else {
             return;
         };
-        let registered_cred = match self.registered.as_ref() {
-            Some(registered) => registered.cred,
+        let (generation, registered_cred) = match self.registered.as_ref() {
+            Some(registered) => (registered.generation, registered.cred),
             None => return,
         };
         let body = match body {
@@ -751,40 +767,10 @@ impl RunnerServer {
             | "session-child-ready"
             | "session-child-exited"
             | "session-cleanup-done" => {
-                if !self.recheck_authority(&request.request_id, &registered_cred, now, host) {
-                    return;
-                }
-                let result = match request.action.as_str() {
-                    "session-next" => {
-                        parse_payload::<EmptyPayload>(&request).and_then(|_| host.session_next())
-                    }
-                    "session-child-started" => parse_payload::<ChildStartedPayload>(&request)
-                        .and_then(|payload| {
-                            host.session_child_started(
-                                payload.pid,
-                                &payload.nonce,
-                                &payload.source,
-                                self.facts.as_ref(),
-                            )
-                        }),
-                    "session-child-ready" => parse_payload::<ChildReadyPayload>(&request)
-                        .and_then(|payload| host.session_child_ready(payload.pid, &payload.nonce)),
-                    "session-child-exited" => parse_payload::<ChildExit>(&request)
-                        .and_then(|exit| host.session_child_exited(exit)),
-                    "session-cleanup-done" => parse_payload::<EmptyPayload>(&request)
-                        .and_then(|_| host.session_cleanup_done()),
-                    _ => unreachable!(),
-                };
-                let response = match result {
-                    Ok(result) => RunnerResponse::ok(&request.request_id, result),
-                    Err(err) => {
-                        let message = err.0;
-                        log_refused("handler", Refusal(message.clone()), Some(&registered_cred));
-                        RunnerResponse::refused(&request.request_id, message)
-                    }
-                };
-                if !self.reply_registered(&response, now) {
-                    self.close_registered(host);
+                let request_id = request.request_id.clone();
+                if let Err(err) = self.begin_lookup(generation, Awaiting::Handler { request }, now)
+                {
+                    self.fail_authority(&request_id, &registered_cred, err, now, host);
                 }
             }
             "session-register" => {
@@ -809,6 +795,50 @@ impl RunnerServer {
         }
     }
 
+    fn dispatch_handler(
+        &mut self,
+        request: &RunnerRequest,
+        cred: &PeerCred,
+        now: Instant,
+        host: &mut dyn RunnerHost,
+    ) {
+        let result = match request.action.as_str() {
+            "session-next" => {
+                parse_payload::<EmptyPayload>(request).and_then(|_| host.session_next())
+            }
+            "session-child-started" => {
+                parse_payload::<ChildStartedPayload>(request).and_then(|payload| {
+                    host.session_child_started(
+                        payload.pid,
+                        &payload.nonce,
+                        &payload.source,
+                        self.facts.as_ref(),
+                    )
+                })
+            }
+            "session-child-ready" => parse_payload::<ChildReadyPayload>(request)
+                .and_then(|payload| host.session_child_ready(payload.pid, &payload.nonce)),
+            "session-child-exited" => {
+                parse_payload::<ChildExit>(request).and_then(|exit| host.session_child_exited(exit))
+            }
+            "session-cleanup-done" => {
+                parse_payload::<EmptyPayload>(request).and_then(|_| host.session_cleanup_done())
+            }
+            _ => return,
+        };
+        let response = match result {
+            Ok(result) => RunnerResponse::ok(&request.request_id, result),
+            Err(err) => {
+                let message = err.0;
+                log_refused("handler", Refusal(message.clone()), Some(cred));
+                RunnerResponse::refused(&request.request_id, message)
+            }
+        };
+        if !self.reply_registered(&response, now) {
+            self.close_registered(host);
+        }
+    }
+
     fn reply_pending_at(&mut self, index: usize, response: &RunnerResponse, now: Instant) {
         let fd = self.pending[index].fd;
         if let Some(body) = encode_response(response) {
@@ -825,24 +855,6 @@ impl RunnerServer {
             return false;
         };
         write_frame(registered.fd, &body, now)
-    }
-
-    fn lookup_authentication(&mut self, cred: &PeerCred) -> Result<i32, Refusal> {
-        if self.lookup_in_flight {
-            return Err(Refusal(
-                "a session unit MainPID lookup is already in flight".to_string(),
-            ));
-        }
-        self.lookup_in_flight = true;
-        let result = authenticate_runner(
-            cred,
-            &self.trust,
-            &self.unit,
-            self.main_pid.as_ref(),
-            self.facts.as_ref(),
-        );
-        self.lookup_in_flight = false;
-        result
     }
 
     fn lookup_cooldown_active(&mut self, now: Instant) -> bool {

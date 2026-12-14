@@ -310,15 +310,35 @@ impl SocketFixture {
         pidfd: Box<dyn PidfdSource>,
         root: PathBuf,
     ) -> Self {
+        let (main_pid, main_calls) = FakeMainPid::counted(main);
+        Self::with_source(
+            creds,
+            Box::new(main_pid),
+            main_calls,
+            facts,
+            read_timeout,
+            pidfd,
+            root,
+        )
+    }
+
+    fn with_source(
+        creds: Vec<PeerCred>,
+        main_pid: Box<dyn MainPidSource>,
+        main_calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        facts: FakeProc,
+        read_timeout: Duration,
+        pidfd: Box<dyn PidfdSource>,
+        root: PathBuf,
+    ) -> Self {
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).expect("runner root");
-        let (main_pid, main_calls) = FakeMainPid::counted(main);
         let server = RunnerServer::bind_with(
             &root,
             (sys::geteuid(), sys::getegid()),
             UNIT,
             &trust(),
-            Box::new(main_pid),
+            main_pid,
             Box::new(facts),
             Box::new(FakePeerCred::new(creds)),
             pidfd,
@@ -387,6 +407,77 @@ impl SocketFixture {
     fn pump_until(&mut self, deadline: Instant) {
         while Instant::now() < deadline {
             self.pump();
+        }
+    }
+
+    fn service_once(&mut self, now: Instant) {
+        let mut fds = Vec::new();
+        let slots = self.server.append_poll(&mut fds);
+        let _ = sys::poll(&mut fds, 0);
+        self.server.service(&fds, &slots, now, &mut self.host);
+    }
+
+    fn service_until_settled(&mut self, now: Instant) {
+        let wall_deadline = Instant::now() + Duration::from_secs(6);
+        while self.server.lookup_pending() {
+            assert!(
+                Instant::now() < wall_deadline,
+                "the lookup worker did not complete"
+            );
+            self.pump_at(now);
+        }
+    }
+
+    fn settle_lookup(&mut self, now: Instant) {
+        let wall_deadline = Instant::now() + Duration::from_secs(6);
+        while self.server.lookup_pending() {
+            assert!(
+                Instant::now() < wall_deadline,
+                "the lookup worker did not complete"
+            );
+            let mut fds = Vec::new();
+            let slots = self.server.append_poll(&mut fds);
+            let mut completion = [libc::pollfd {
+                fd: self.server.worker.completion_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            }];
+            let _ = sys::poll(&mut completion, 500);
+            for entry in fds.iter_mut() {
+                entry.revents = 0;
+            }
+            fds[slots.completion].revents = completion[0].revents;
+            self.server.service(&fds, &slots, now, &mut self.host);
+        }
+    }
+
+    fn pump_at_settled(&mut self, now: Instant) {
+        self.pump_at(now);
+        if self.server.lookup_pending() {
+            self.settle_lookup(now);
+            self.pump_at(now);
+        }
+    }
+
+    fn service_until_worker_idle(&mut self, now: Instant) {
+        let wall_deadline = Instant::now() + Duration::from_secs(6);
+        while !self.server.worker_idle() {
+            assert!(
+                Instant::now() < wall_deadline,
+                "the lookup worker did not finish"
+            );
+            self.pump_at(now);
+        }
+    }
+
+    fn wait_main_calls(&self, expected: usize) {
+        let wall_deadline = Instant::now() + Duration::from_secs(2);
+        while self.main_calls() != expected {
+            assert!(
+                Instant::now() < wall_deadline,
+                "the lookup worker did not start the expected call"
+            );
+            std::thread::sleep(Duration::from_millis(1));
         }
     }
 }
@@ -465,6 +556,19 @@ fn expect_closed(fd: i32) {
 
 fn error_of(response: &serde_json::Value) -> &str {
     response["error"].as_str().unwrap_or("")
+}
+
+fn expect_reply_ready(fd: i32, timeout_ms: i32) {
+    let mut fds = [libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    }];
+    let _ = sys::poll(&mut fds, timeout_ms);
+    assert!(
+        fds[0].revents & (libc::POLLIN | libc::POLLHUP) != 0,
+        "expected a reply within {timeout_ms} ms"
+    );
 }
 
 #[test]
@@ -1255,17 +1359,17 @@ fn poll_timeout_is_bounded_by_the_host_deadline() {
         deadline: None,
         expirations: 0,
     };
-    assert_eq!(RunnerServer::poll_timeout(&host, now, cap), cap);
+    assert_eq!(RunnerServer::host_timeout(&host, now, cap), cap);
     host.deadline = Some(now + Duration::from_millis(10));
     assert_eq!(
-        RunnerServer::poll_timeout(&host, now, cap),
+        RunnerServer::host_timeout(&host, now, cap),
         Duration::from_millis(10)
     );
     host.deadline = Some(now + Duration::from_secs(90));
-    assert_eq!(RunnerServer::poll_timeout(&host, now, cap), cap);
+    assert_eq!(RunnerServer::host_timeout(&host, now, cap), cap);
     host.deadline = Some(now);
     assert_eq!(
-        RunnerServer::poll_timeout(&host, now, cap),
+        RunnerServer::host_timeout(&host, now, cap),
         Duration::from_millis(1)
     );
 }
@@ -1681,7 +1785,7 @@ fn flood_accepts_are_capped_and_lookups_are_cooled_down() {
     );
 
     for _ in 0..20 {
-        fixture.pump_at(base);
+        fixture.pump_at_settled(base);
         assert!(
             fixture.server.pending() <= 4,
             "a pass must not accept more than the cap"
@@ -1707,8 +1811,8 @@ fn flood_accepts_are_capped_and_lookups_are_cooled_down() {
         retry,
         &request("session-register", "1123456789abcdef0123456789abcdef"),
     );
-    fixture.pump_at(base + Duration::from_millis(150));
-    fixture.pump_at(base + Duration::from_millis(150));
+    fixture.pump_at_settled(base + Duration::from_millis(150));
+    fixture.pump_at_settled(base + Duration::from_millis(150));
     assert_eq!(receive(retry)["status"], "ok");
     assert_eq!(
         fixture.main_calls(),
@@ -1736,7 +1840,7 @@ fn registered_runner_recheck_bypasses_an_active_cooldown() {
         &request("session-register", "0123456789abcdef0123456789abcdef"),
     );
     fixture.pump_at(base);
-    fixture.pump_at(base);
+    fixture.pump_at_settled(base);
     assert_eq!(receive(first)["status"], "ok");
     assert_eq!(fixture.main_calls(), 1);
 
@@ -1748,7 +1852,7 @@ fn registered_runner_recheck_bypasses_an_active_cooldown() {
         first,
         &request("session-next", "2123456789abcdef0123456789abcdef"),
     );
-    fixture.pump_at(base);
+    fixture.pump_at_settled(base);
     let response = receive(first);
     assert_eq!(response["status"], "refused");
     assert!(error_of(&response).contains("not available"));
@@ -1800,4 +1904,551 @@ fn malformed_and_oversized_frames_are_refused_without_echoing_input() {
     assert_eq!(response["status"], "refused");
     assert!(error_of(&response).contains("exceeds"));
     sys::close(fd);
+}
+
+struct SlowMainPid {
+    calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    delay: Duration,
+}
+
+impl MainPidSource for SlowMainPid {
+    fn main_pid(&self, _unit: &str) -> Result<i32, Refusal> {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        std::thread::sleep(self.delay);
+        Ok(MAIN_PID)
+    }
+}
+
+struct GatedMainPid {
+    calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    gate: std::sync::Mutex<std::sync::mpsc::Receiver<Result<i32, Refusal>>>,
+}
+
+impl MainPidSource for GatedMainPid {
+    fn main_pid(&self, _unit: &str) -> Result<i32, Refusal> {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.gate
+            .lock()
+            .expect("gated main pid")
+            .recv()
+            .unwrap_or_else(|_| Err(Refusal("no scripted MainPID".to_string())))
+    }
+}
+
+fn gated_fixture(
+    creds: Vec<PeerCred>,
+    read_timeout: Duration,
+) -> (SocketFixture, std::sync::mpsc::Sender<Result<i32, Refusal>>) {
+    let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let fixture = SocketFixture::with_source(
+        creds,
+        Box::new(GatedMainPid {
+            calls: calls.clone(),
+            gate: std::sync::Mutex::new(receiver),
+        }),
+        calls,
+        happy_proc(MAIN_PID),
+        read_timeout,
+        Box::new(SystemPidfd),
+        SocketFixture::root(),
+    );
+    (fixture, sender)
+}
+
+#[test]
+fn session_register_does_not_wait_for_the_main_pid_lookup() {
+    let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut fixture = SocketFixture::with_source(
+        vec![cred(SESSION_UID, MAIN_PID)],
+        Box::new(SlowMainPid {
+            calls: calls.clone(),
+            delay: Duration::from_secs(2),
+        }),
+        calls,
+        happy_proc(MAIN_PID),
+        Duration::from_secs(30),
+        Box::new(SystemPidfd),
+        SocketFixture::root(),
+    );
+    let fd = fixture.connect();
+    let now = Instant::now();
+    fixture.pump_at(now);
+    send(
+        fd,
+        &request("session-register", "0123456789abcdef0123456789abcdef"),
+    );
+    let started = Instant::now();
+    fixture.service_once(now);
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_millis(200),
+        "the register frame waited for the lookup: {elapsed:?}"
+    );
+    assert!(fixture.server.lookup_pending());
+    assert!(!fixture.server.registered());
+    fixture.wait_main_calls(1);
+
+    fixture.service_until_settled(now);
+    let response = receive(fd);
+    assert_eq!(response["status"], "ok");
+    assert_eq!(response["result"]["registered"], true);
+    assert_eq!(response["result"]["sessionUnit"], UNIT);
+    assert!(fixture.server.registered());
+    assert_eq!(fixture.main_calls(), 1);
+    sys::close(fd);
+}
+
+#[test]
+fn registered_message_does_not_wait_for_the_main_pid_lookup() {
+    let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut fixture = SocketFixture::with_source(
+        vec![cred(SESSION_UID, MAIN_PID)],
+        Box::new(SlowMainPid {
+            calls: calls.clone(),
+            delay: Duration::from_secs(2),
+        }),
+        calls,
+        happy_proc(MAIN_PID),
+        Duration::from_secs(30),
+        Box::new(SystemPidfd),
+        SocketFixture::root(),
+    );
+    let fd = fixture.connect();
+    let now = Instant::now();
+    fixture.pump_at(now);
+    send(
+        fd,
+        &request("session-register", "0123456789abcdef0123456789abcdef"),
+    );
+    fixture.pump_at(now);
+    fixture.service_until_settled(now);
+    assert_eq!(receive(fd)["status"], "ok");
+    assert!(fixture.server.registered());
+    assert_eq!(fixture.main_calls(), 1);
+
+    send(
+        fd,
+        &request("session-next", "1123456789abcdef0123456789abcdef"),
+    );
+    let started = Instant::now();
+    fixture.service_once(now);
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_millis(200),
+        "the handler frame waited for the lookup: {elapsed:?}"
+    );
+    assert!(fixture.server.lookup_pending());
+    fixture.wait_main_calls(2);
+    assert_eq!(fixture.host.next_calls, 0);
+
+    fixture.service_until_settled(now);
+    let response = receive(fd);
+    assert_eq!(response["status"], "refused");
+    assert!(
+        error_of(&response).contains("not available"),
+        "{response:?}"
+    );
+    assert_eq!(fixture.host.next_calls, 1);
+    assert!(fixture.server.registered());
+    assert_eq!(fixture.host.disconnects, 0);
+    sys::close(fd);
+}
+
+#[test]
+fn lookup_timeout_refuses_the_register_and_sets_the_cooldown() {
+    let (mut fixture, gate) = gated_fixture(
+        vec![cred(SESSION_UID, MAIN_PID), cred(SESSION_UID, MAIN_PID)],
+        Duration::from_secs(30),
+    );
+    let fd = fixture.connect();
+    let now = Instant::now();
+    fixture.pump_at(now);
+    send(
+        fd,
+        &request("session-register", "0123456789abcdef0123456789abcdef"),
+    );
+    fixture.service_once(now);
+    assert!(fixture.server.lookup_pending());
+    fixture.wait_main_calls(1);
+
+    fixture.service_once(now + MAIN_PID_TIMEOUT - Duration::from_millis(1));
+    assert!(fixture.server.lookup_pending());
+    assert!(!fixture.server.registered());
+
+    fixture.service_once(now + MAIN_PID_TIMEOUT);
+    expect_reply_ready(fd, 500);
+    let response = receive(fd);
+    assert_eq!(response["status"], "refused");
+    assert_eq!(error_of(&response), "runner authentication failed");
+    expect_closed(fd);
+    assert!(!fixture.server.registered());
+    assert!(!fixture.server.lookup_pending());
+
+    let inside_cooldown = now + MAIN_PID_TIMEOUT + Duration::from_millis(10);
+    let again = fixture.connect();
+    fixture.service_once(inside_cooldown);
+    send(
+        again,
+        &request("session-register", "1123456789abcdef0123456789abcdef"),
+    );
+    fixture.service_once(inside_cooldown);
+    expect_reply_ready(again, 500);
+    let second = receive(again);
+    assert_eq!(second["status"], "refused");
+    assert!(error_of(&second).contains("try again"), "{second:?}");
+    expect_closed(again);
+    assert_eq!(fixture.main_calls(), 1);
+
+    gate.send(Ok(MAIN_PID)).expect("release the late lookup");
+    fixture.service_until_worker_idle(now + MAIN_PID_TIMEOUT);
+    assert!(!fixture.server.registered());
+    assert_eq!(fixture.main_calls(), 1);
+    sys::close(fd);
+    sys::close(again);
+}
+
+#[test]
+fn lookup_timeout_closes_the_registered_runner_and_late_completion_changes_nothing() {
+    let (mut fixture, gate) =
+        gated_fixture(vec![cred(SESSION_UID, MAIN_PID)], Duration::from_secs(30));
+    let fd = fixture.connect();
+    let now = Instant::now();
+    fixture.pump_at(now);
+    send(
+        fd,
+        &request("session-register", "0123456789abcdef0123456789abcdef"),
+    );
+    fixture.service_once(now);
+    gate.send(Ok(MAIN_PID))
+        .expect("release the register lookup");
+    fixture.pump_at(now);
+    fixture.service_until_settled(now);
+    assert_eq!(receive(fd)["status"], "ok");
+    assert!(fixture.server.registered());
+
+    let base = now + Duration::from_millis(200);
+    send(
+        fd,
+        &request("session-next", "1123456789abcdef0123456789abcdef"),
+    );
+    fixture.service_once(base);
+    assert!(fixture.server.lookup_pending());
+    fixture.wait_main_calls(2);
+    assert_eq!(fixture.host.disconnects, 0);
+
+    fixture.service_once(base + MAIN_PID_TIMEOUT);
+    expect_reply_ready(fd, 500);
+    let refused = receive(fd);
+    assert_eq!(refused["status"], "refused");
+    assert_eq!(error_of(&refused), "runner authentication failed");
+    assert!(!fixture.server.registered());
+    assert_eq!(fixture.host.disconnects, 1);
+    expect_closed(fd);
+
+    gate.send(Ok(MAIN_PID)).expect("release the late lookup");
+    fixture.service_until_worker_idle(base + MAIN_PID_TIMEOUT);
+    assert!(!fixture.server.registered());
+    assert_eq!(fixture.host.disconnects, 1);
+    assert_eq!(fixture.host.next_calls, 0);
+    assert_eq!(fixture.main_calls(), 2);
+    sys::close(fd);
+}
+
+#[test]
+fn late_completion_for_a_closed_connection_is_discarded() {
+    let mut reused = false;
+    for attempt in 0..10 {
+        if late_completion_for_a_closed_connection_attempt(attempt) {
+            reused = true;
+            break;
+        }
+    }
+    assert!(reused, "no attempt reused the closed fd number");
+}
+
+fn late_completion_for_a_closed_connection_attempt(_attempt: usize) -> bool {
+    let (mut fixture, gate) = gated_fixture(
+        vec![cred(SESSION_UID, MAIN_PID), cred(SESSION_UID, MAIN_PID)],
+        Duration::from_millis(100),
+    );
+    let now = Instant::now();
+    let old = fixture.connect();
+    fixture.pump_at(now);
+    send(
+        old,
+        &request("session-register", "0123456789abcdef0123456789abcdef"),
+    );
+    fixture.service_once(now);
+    assert!(fixture.server.lookup_pending());
+    fixture.wait_main_calls(1);
+    let old_server_fd = fixture.server.pending_fds();
+    assert_eq!(old_server_fd.len(), 1);
+
+    sys::close(old);
+    let expired = now + Duration::from_millis(150);
+    fixture.service_once(expired);
+    assert_eq!(fixture.server.pending(), 0);
+    assert!(fixture.server.lookup_pending());
+
+    let new = fixture.connect();
+    fixture.service_once(expired);
+    let new_server_fd = fixture.server.pending_fds();
+    if new_server_fd != old_server_fd {
+        return false;
+    }
+    assert_eq!(fixture.main_calls(), 1);
+    assert_eq!(fixture.host.disconnects, 0);
+
+    gate.send(Ok(MAIN_PID)).expect("release the old lookup");
+    fixture.service_until_worker_idle(expired);
+    assert!(!fixture.server.registered());
+    assert_eq!(fixture.server.pending(), 1);
+    assert_eq!(fixture.host.disconnects, 0);
+    let mut poll = [libc::pollfd {
+        fd: new,
+        events: libc::POLLIN,
+        revents: 0,
+    }];
+    let _ = sys::poll(&mut poll, 50);
+    assert_eq!(
+        poll[0].revents, 0,
+        "the new connection must not be answered"
+    );
+    assert_eq!(fixture.main_calls(), 1);
+
+    send(
+        new,
+        &request("session-register", "1123456789abcdef0123456789abcdef"),
+    );
+    fixture.service_once(expired);
+    assert!(fixture.server.lookup_pending());
+    fixture.wait_main_calls(2);
+    gate.send(Ok(MAIN_PID)).expect("release the new lookup");
+    fixture.service_until_settled(expired);
+    let response = receive(new);
+    assert_eq!(response["status"], "ok");
+    assert_eq!(response["result"]["registered"], true);
+    assert!(fixture.server.registered());
+    sys::close(new);
+    true
+}
+
+#[test]
+fn busy_worker_refuses_a_new_attempt_at_once() {
+    let (mut fixture, gate) = gated_fixture(
+        vec![
+            cred(SESSION_UID, MAIN_PID),
+            cred(SESSION_UID, MAIN_PID),
+            cred(SESSION_UID, MAIN_PID),
+        ],
+        Duration::from_secs(30),
+    );
+    let now = Instant::now();
+    let first = fixture.connect();
+    fixture.pump_at(now);
+    send(
+        first,
+        &request("session-register", "0123456789abcdef0123456789abcdef"),
+    );
+    fixture.service_once(now);
+    assert!(fixture.server.lookup_pending());
+    fixture.wait_main_calls(1);
+    fixture.service_once(now + MAIN_PID_TIMEOUT);
+    assert_eq!(receive(first)["status"], "refused");
+    expect_closed(first);
+    assert!(!fixture.server.lookup_pending());
+    assert_eq!(fixture.main_calls(), 1);
+
+    let retry = now + MAIN_PID_TIMEOUT + Duration::from_millis(150);
+    let second = fixture.connect();
+    fixture.service_once(retry);
+    send(
+        second,
+        &request("session-register", "1123456789abcdef0123456789abcdef"),
+    );
+    let started = Instant::now();
+    fixture.service_once(retry);
+    assert!(
+        started.elapsed() < Duration::from_millis(200),
+        "the busy worker must fail closed at once"
+    );
+    let mut poll = [libc::pollfd {
+        fd: second,
+        events: libc::POLLIN,
+        revents: 0,
+    }];
+    let _ = sys::poll(&mut poll, 100);
+    assert!(
+        poll[0].revents & libc::POLLIN != 0,
+        "the refused attempt must be answered at once"
+    );
+    let response = receive(second);
+    assert_eq!(response["status"], "refused");
+    assert_eq!(error_of(&response), "runner authentication failed");
+    expect_closed(second);
+    assert_eq!(
+        fixture.main_calls(),
+        1,
+        "the busy worker must not receive a second lookup"
+    );
+    assert!(!fixture.server.registered());
+
+    gate.send(Ok(MAIN_PID)).expect("release the expired lookup");
+    fixture.service_until_worker_idle(retry);
+    let later = retry + Duration::from_millis(150);
+    let third = fixture.connect();
+    fixture.service_once(later);
+    send(
+        third,
+        &request("session-register", "2123456789abcdef0123456789abcdef"),
+    );
+    fixture.service_once(later);
+    assert!(fixture.server.lookup_pending());
+    fixture.wait_main_calls(2);
+    gate.send(Ok(MAIN_PID)).expect("release the new lookup");
+    fixture.service_until_settled(later);
+    let response = receive(third);
+    assert_eq!(response["status"], "ok");
+    assert_eq!(response["result"]["registered"], true);
+    assert!(fixture.server.registered());
+    sys::close(second);
+    sys::close(third);
+}
+
+struct PanicOnceMainPid {
+    calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl MainPidSource for PanicOnceMainPid {
+    fn main_pid(&self, _unit: &str) -> Result<i32, Refusal> {
+        let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if call == 0 {
+            panic!("scripted MainPID panic");
+        }
+        Ok(MAIN_PID)
+    }
+}
+
+fn completion_ready(fixture: &mut SocketFixture) -> bool {
+    let mut fds = Vec::new();
+    let slots = fixture.server.append_poll(&mut fds);
+    let _ = sys::poll(&mut fds, 0);
+    if slots.completion < fds.len() {
+        fds[slots.completion].revents != 0
+    } else {
+        false
+    }
+}
+
+#[test]
+fn second_ready_frame_waits_for_the_pending_lookup() {
+    let (mut fixture, gate) = gated_fixture(
+        vec![cred(SESSION_UID, MAIN_PID), cred(SESSION_UID, 6666)],
+        Duration::from_secs(30),
+    );
+    let now = Instant::now();
+    let first = fixture.connect();
+    let second = fixture.connect();
+    fixture.pump_at(now);
+    assert_eq!(fixture.server.pending(), 2);
+    send(
+        first,
+        &request("session-register", "0123456789abcdef0123456789abcdef"),
+    );
+    send(
+        second,
+        &request("session-register", "1123456789abcdef0123456789abcdef"),
+    );
+    fixture.service_once(now);
+    fixture.wait_main_calls(1);
+    assert!(fixture.server.lookup_pending());
+    assert_eq!(
+        fixture.server.pending(),
+        2,
+        "the second ready frame must stay unread while the lookup is in flight"
+    );
+    for fd in [first, second] {
+        let mut poll = [libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        }];
+        let _ = sys::poll(&mut poll, 0);
+        assert_eq!(poll[0].revents, 0, "no frame may be answered yet");
+    }
+
+    gate.send(Ok(MAIN_PID)).expect("release the first lookup");
+    fixture.pump_at_settled(now);
+    let registered = receive(first);
+    assert_eq!(registered["status"], "ok");
+    assert_eq!(registered["result"]["registered"], true);
+    assert!(fixture.server.registered());
+
+    fixture.pump_at_settled(now);
+    expect_reply_ready(second, 500);
+    let repeated = receive(second);
+    assert_eq!(repeated["status"], "refused");
+    assert_eq!(error_of(&repeated), "a runner is already registered");
+    expect_closed(second);
+    assert!(fixture.server.registered());
+    assert_eq!(fixture.main_calls(), 1);
+    sys::close(first);
+    sys::close(second);
+}
+
+#[test]
+fn main_pid_panic_fails_closed_without_spinning() {
+    let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut fixture = SocketFixture::with_source(
+        vec![cred(SESSION_UID, MAIN_PID), cred(SESSION_UID, MAIN_PID)],
+        Box::new(PanicOnceMainPid {
+            calls: calls.clone(),
+        }),
+        calls,
+        happy_proc(MAIN_PID),
+        Duration::from_secs(30),
+        Box::new(SystemPidfd),
+        SocketFixture::root(),
+    );
+    let fd = fixture.connect();
+    let now = Instant::now();
+    fixture.pump_at(now);
+    send(
+        fd,
+        &request("session-register", "0123456789abcdef0123456789abcdef"),
+    );
+    fixture.service_once(now);
+    fixture.wait_main_calls(1);
+    fixture.pump_at_settled(now);
+    expect_reply_ready(fd, 500);
+    let response = receive(fd);
+    assert_eq!(response["status"], "refused");
+    assert_eq!(error_of(&response), "runner authentication failed");
+    expect_closed(fd);
+    assert!(!fixture.server.registered());
+
+    assert!(
+        !completion_ready(&mut fixture),
+        "the completion fd must not stay ready after the lookup failed"
+    );
+
+    let later = now + Duration::from_millis(150);
+    let retry = fixture.connect();
+    fixture.service_once(later);
+    send(
+        retry,
+        &request("session-register", "1123456789abcdef0123456789abcdef"),
+    );
+    fixture.service_once(later);
+    fixture.wait_main_calls(2);
+    fixture.pump_at_settled(later);
+    expect_reply_ready(retry, 500);
+    let ok = receive(retry);
+    assert_eq!(ok["status"], "ok");
+    assert_eq!(ok["result"]["registered"], true);
+    assert!(fixture.server.registered());
+    assert!(!completion_ready(&mut fixture));
+    sys::close(fd);
+    sys::close(retry);
 }

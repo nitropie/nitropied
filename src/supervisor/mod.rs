@@ -482,7 +482,10 @@ impl Supervisor {
     }
 
     fn daemon_timeout(&self, now: Instant) -> Duration {
-        runner::RunnerServer::poll_timeout(self, now, POLL_INTERVAL)
+        match self.session_runner.as_ref() {
+            Some(server) => server.poll_timeout(self, now, POLL_INTERVAL),
+            None => runner::RunnerServer::host_timeout(self, now, POLL_INTERVAL),
+        }
     }
 
     fn daemon_step(&mut self, now: Instant) -> Result<DaemonStep, Refusal> {
