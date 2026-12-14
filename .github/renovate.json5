@@ -1,6 +1,6 @@
 {
   $schema: "https://docs.renovatebot.com/renovate-schema.json",
-  extends: ["github>nitropie/devenv//renovate.json5"],
+  extends: ["github>nitropie/devenv//renovate-config.json5"],
 
   cargo: {
     enabled: true,
