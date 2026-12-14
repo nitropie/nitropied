@@ -15,3 +15,9 @@
 *.swp
 *~
 .DS_Store
+
+# devenv and git-hooks
+.devenv*
+devenv.local.nix
+devenv.local.yaml
+.pre-commit-config.yaml

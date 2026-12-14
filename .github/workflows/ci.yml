@@ -1,0 +1,21 @@
+name: Run CI checks
+
+on: # yamllint disable-line rule:truthy
+  pull_request:
+    types: [opened, synchronize, labeled]
+    branches:
+      - "**"
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+      - uses: cachix/install-nix-action@v31
+      - uses: cachix/cachix-action@v17
+        with:
+          name: devenv
+      - run: nix profile add nixpkgs#devenv
+      - run: devenv test --dont-override-dotfile

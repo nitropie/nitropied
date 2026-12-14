@@ -1,0 +1,3 @@
+# The switch request golden is a byte-for-byte contract fixture shared with the
+# ES-DE fork; prettier would reflow it and break the comparison.
+tests/data/
