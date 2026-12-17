@@ -11,6 +11,7 @@ mod bus;
 mod cleanup;
 pub(crate) mod core;
 pub mod state;
+mod types;
 pub mod worker;
 
 pub use state::{
@@ -19,7 +20,5 @@ pub use state::{
 };
 
 pub use cleanup::clear_all_networks_at;
-pub use worker::{
-    Ipv4Resolver, NoWifi, Secret, SnapshotSink, WifiCommand, WifiControl, WifiHandle, WifiWorker,
-    MAX_COMMANDS,
-};
+pub use types::{Ipv4Resolver, NoWifi, Secret, SnapshotSink, WifiCommand, WifiControl};
+pub use worker::{WifiHandle, WifiWorker, MAX_COMMANDS};

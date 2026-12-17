@@ -1,4 +1,4 @@
-use super::worker::{Secret, WifiCommand};
+use super::types::{RfkillEvent, Secret, WifiCommand, RFKILL_TYPE_WLAN};
 use crate::sys::zeroize_volatile;
 use crate::wifi::state::{
     WifiBss, WifiKeyMgmt, WifiOp, WifiSavedNetwork, WifiSecurity, WifiSnapshot, WifiState,
@@ -374,7 +374,7 @@ pub(crate) enum CoreEvent {
     Command(WifiCommand),
     Signal(SignalEvent),
     Reply(Token, Result<ReplyValue, String>),
-    Rfkill(Vec<super::worker::RfkillEvent>),
+    Rfkill(Vec<RfkillEvent>),
     RfkillWritten {
         powered: bool,
         result: Result<(), String>,
@@ -1594,10 +1594,10 @@ impl Core {
         self.publish();
     }
 
-    fn handle_rfkill(&mut self, events: &[super::worker::RfkillEvent]) {
+    fn handle_rfkill(&mut self, events: &[RfkillEvent]) {
         let mut changed = false;
         for event in events {
-            if event.kind != super::worker::RFKILL_TYPE_WLAN {
+            if event.kind != RFKILL_TYPE_WLAN {
                 continue;
             }
             self.rfkill_known = true;

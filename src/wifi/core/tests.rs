@@ -1,6 +1,6 @@
 use super::*;
 use crate::wifi::state::WifiBss;
-use crate::wifi::worker::{RfkillEvent, Secret, WifiCommand};
+use crate::wifi::types::{RfkillEvent, Secret, WifiCommand};
 
 const INTERFACE: &str = "/fi/w1/wpa_supplicant1/Interfaces/0";
 const TARGET: &str = "/fi/w1/wpa_supplicant1/Interfaces/0/Networks/0";
@@ -437,7 +437,7 @@ fn rfkill_events_set_power_and_the_hard_block() {
     let mut core = ready_core();
     let effects = core.handle(CoreEvent::Rfkill(vec![RfkillEvent {
         idx: 0,
-        kind: crate::wifi::worker::RFKILL_TYPE_WLAN,
+        kind: crate::wifi::types::RFKILL_TYPE_WLAN,
         op: 2,
         soft: 1,
         hard: 1,
