@@ -858,8 +858,8 @@ fn validate_rollback_device_settings(
 fn validate_power(request: &ActionRequest) -> Result<(), Refusal> {
     // Power is valid from the chooser/onboarding (menu setting applies)
     // and from a permanent profile session (user/admin; Guest is denied
-    // by the action handler). Kiosk is a session override owned by a
-    // later slice, not a client-supplied field.
+    // by the action handler). Kiosk is a session gate, not a
+    // client-supplied field.
     let power = require(&request.power_action, "powerAction")?;
     if !POWER_ACTIONS.contains(&power.as_str()) {
         return refuse("session request powerAction is not recognised");

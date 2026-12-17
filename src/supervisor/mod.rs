@@ -36,8 +36,6 @@ mod startup;
 mod state;
 
 const BACKOFF_SECONDS: [f64; 4] = [2.0, 5.0, 10.0, 15.0];
-#[allow(dead_code)] // reserved by the boot-chooser slice (.5); named here for the contract
-const CHOOSER_AUTOSELECT_SECONDS: Option<f64> = None;
 const KILL_GRACE: Duration = Duration::from_secs(5);
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(25);
 const POLL_INTERVAL: Duration = Duration::from_millis(50);

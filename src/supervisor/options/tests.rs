@@ -195,3 +195,129 @@ fn a_child_exit_status_equal_to_the_refusal_status_does_not_prevent_restarts() {
     assert_eq!(session_exit_status(70), 70);
     assert_eq!(session_exit_status(143), 143);
 }
+
+#[test]
+fn timing_defaults_are_preserved_for_both_parsers() {
+    let arguments = |items: &[&str]| {
+        items
+            .iter()
+            .map(|item| item.to_string())
+            .collect::<Vec<_>>()
+    };
+    let opts = empty_options();
+    assert_eq!(opts.ready_timeout, Duration::from_secs(60));
+    assert_eq!(opts.straggler_wait, Duration::from_secs(3));
+    assert_eq!(opts.backoff, vec![2.0, 5.0, 10.0, 15.0]);
+
+    let session_opts = session::SessionOptions::new("/etc/nitropie/profile-config.json".into());
+    assert_eq!(session_opts.ready_timeout, Duration::from_secs(60));
+    assert_eq!(session_opts.straggler_wait, Duration::from_secs(3));
+    assert_eq!(session_opts.backoff, vec![2.0, 5.0, 10.0, 15.0]);
+
+    let parsed = parse_session(&arguments(&[
+        "--config-file",
+        "/etc/nitropie/profile-config.json",
+    ]))
+    .expect("defaults from session parser");
+    assert_eq!(parsed.ready_timeout, Duration::from_secs(60));
+    assert_eq!(parsed.straggler_wait, Duration::from_secs(3));
+    assert_eq!(parsed.backoff, vec![2.0, 5.0, 10.0, 15.0]);
+}
+
+#[test]
+fn session_timing_flags_refuse_non_finite_negative_and_overflowing_values() {
+    let arguments = |items: &[&str]| {
+        items
+            .iter()
+            .map(|item| item.to_string())
+            .collect::<Vec<_>>()
+    };
+    let invalid = ["-1", "-0.5", "NaN", "inf", "-inf", "1e400", "1e300"];
+    for (flag, value) in invalid.iter().flat_map(|value| {
+        [
+            "--ready-timeout-secs",
+            "--straggler-wait-secs",
+            "--backoff-seconds",
+        ]
+        .into_iter()
+        .map(move |flag| (flag, *value))
+    }) {
+        let argv = arguments(&[
+            "--config-file",
+            "/etc/nitropie/profile-config.json",
+            flag,
+            value,
+        ]);
+        let error = parse_session(&argv)
+            .err()
+            .unwrap_or_else(|| panic!("{flag} {value} must be refused"));
+        assert!(error.0.contains(flag), "{flag} {value}: {error:?}");
+    }
+
+    for (flag, value) in [
+        ("--ready-timeout-secs", "not-a-number"),
+        ("--straggler-wait-secs", "not-a-number"),
+        ("--backoff-seconds", "1,not-a-number"),
+        ("--backoff-seconds", "1,NaN"),
+        ("--backoff-seconds", "-1,2"),
+        ("--backoff-seconds", " , "),
+    ] {
+        let argv = arguments(&[
+            "--config-file",
+            "/etc/nitropie/profile-config.json",
+            flag,
+            value,
+        ]);
+        let error = parse_session(&argv)
+            .err()
+            .unwrap_or_else(|| panic!("{flag} {value:?} must be refused"));
+        assert!(error.0.contains(flag), "{flag} {value:?}: {error:?}");
+    }
+}
+
+#[test]
+fn session_timing_flags_accept_valid_values_including_straggler_clamp() {
+    let arguments = |items: &[&str]| {
+        items
+            .iter()
+            .map(|item| item.to_string())
+            .collect::<Vec<_>>()
+    };
+    let opts = parse_session(&arguments(&[
+        "--config-file",
+        "/etc/nitropie/profile-config.json",
+        "--ready-timeout-secs",
+        "0",
+        "--straggler-wait-secs",
+        "2.25",
+        "--backoff-seconds",
+        " 0, 0.5,2.5 , 15 ",
+    ]))
+    .expect("valid timing values");
+    assert_eq!(opts.ready_timeout, Duration::ZERO);
+    assert_eq!(opts.straggler_wait, Duration::from_secs_f64(2.25));
+    assert_eq!(opts.backoff, vec![0.0, 0.5, 2.5, 15.0]);
+
+    let clamped = parse_session(&arguments(&[
+        "--config-file",
+        "/etc/nitropie/profile-config.json",
+        "--straggler-wait-secs",
+        "9",
+    ]))
+    .expect("straggler wait clamps to five seconds");
+    assert_eq!(clamped.straggler_wait, Duration::from_secs(5));
+
+    let common = arguments(&[
+        "--ready-timeout-secs",
+        "4.5",
+        "--straggler-wait-secs",
+        "1",
+        "--backoff-seconds",
+        "1,2",
+    ]);
+    let mut opts = empty_options();
+    parse_common(&common, 0, &mut opts).expect("shared parser");
+    assert_eq!(opts.ready_timeout, Duration::from_secs_f64(4.5));
+    assert_eq!(opts.straggler_wait, Duration::from_secs(1));
+    assert_eq!(opts.backoff, vec![1.0, 2.0]);
+}

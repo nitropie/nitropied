@@ -11,7 +11,6 @@
 //! committed row back; `reset_password` does exactly that inside its
 //! transaction and rolls back when the committed state is not the requested
 //! state.
-#![allow(dead_code)] // settings history is consumed by the device-settings slice
 
 use crate::domain::{SettingValue, SCOPES};
 use crate::error::Refusal;

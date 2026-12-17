@@ -925,7 +925,6 @@ fn a_requested_shutdown_is_a_clean_quit_and_an_unrequested_sigterm_is_a_crash() 
 #[test]
 fn backoff_schedule_is_bounded_and_growing() {
     assert_eq!(BACKOFF_SECONDS, [2.0, 5.0, 10.0, 15.0]);
-    assert!(CHOOSER_AUTOSELECT_SECONDS.is_none());
 }
 
 #[test]

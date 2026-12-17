@@ -11,7 +11,6 @@
 //! (`@NITROPIE_PROFILE_ROOT@`). An artifact whose bytes contain the token is
 //! materialized per profile with the token substituted; artifacts without it
 //! are linked.
-#![allow(dead_code)] // the settings/history slices consume the remaining fields
 
 use crate::device::UserRow;
 use crate::domain::{

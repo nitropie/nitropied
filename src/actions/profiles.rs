@@ -229,20 +229,23 @@ pub(super) fn delete_user(
             "only an admin may re-authenticate a deletion".to_string(),
         ));
     }
-    let target_user = device
-        .user_by_id(target)?
-        .ok_or_else(|| ActionError::Refused("no such profile".to_string()))?;
-    if actor.id != target_user.id && !actor.is_admin() {
-        return Err(ActionError::Refused(
-            "a user may only delete their own profile".to_string(),
-        ));
+    if let Err(Refusal(message)) = device.delete_user(&actor_id, target, context.now) {
+        return Err(match message {
+            message
+                if message == format!("no profile matches {actor_id:?}")
+                    || message == format!("no profile matches {target:?}") =>
+            {
+                ActionError::Refused("no such profile".to_string())
+            }
+            message
+                if message == "a user may only delete their own profile"
+                    || message == "the last admin profile cannot be deleted" =>
+            {
+                ActionError::Refused(message)
+            }
+            message => ActionError::Fatal(Refusal(message)),
+        });
     }
-    if target_user.is_admin() && device.admin_count()? <= 1 {
-        return Err(ActionError::Refused(
-            "the last admin profile cannot be deleted".to_string(),
-        ));
-    }
-    device.delete_user(&actor_id, target, context.now)?;
     let cleanup = Vec::new();
     let remaining = device.user_count()?;
     let route = if remaining == 0 {

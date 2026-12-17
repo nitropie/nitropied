@@ -39,6 +39,53 @@ fn need(args: &[String], index: &mut usize, flag: &str) -> Result<String, Refusa
         .ok_or_else(|| Refusal(format!("{flag} requires a value")))
 }
 
+fn parse_seconds(flag: &str, value: &str) -> Result<f64, Refusal> {
+    value
+        .parse::<f64>()
+        .map_err(|_| Refusal(format!("{flag} must be a number")))
+}
+
+fn parse_duration_seconds(flag: &str, value: &str) -> Result<Duration, Refusal> {
+    let secs = parse_seconds(flag, value)?;
+    if !secs.is_finite() || secs < 0.0 {
+        return Err(Refusal(format!(
+            "{flag} must be a finite non-negative number of seconds"
+        )));
+    }
+    Duration::try_from_secs_f64(secs).map_err(|_| {
+        Refusal(format!(
+            "{flag} must be a finite non-negative number of seconds"
+        ))
+    })
+}
+
+fn parse_straggler_wait(flag: &str, value: &str) -> Result<Duration, Refusal> {
+    Ok(parse_duration_seconds(flag, value)?.min(Duration::from_secs(5)))
+}
+
+fn parse_backoff_seconds(flag: &str, value: &str) -> Result<Vec<f64>, Refusal> {
+    let mut table = Vec::new();
+    for part in value.split(',') {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        let secs = part
+            .parse::<f64>()
+            .map_err(|_| Refusal(format!("{flag} must be a list")))?;
+        if !secs.is_finite() || secs < 0.0 || Duration::try_from_secs_f64(secs).is_err() {
+            return Err(Refusal(format!(
+                "{flag} must be a list of finite non-negative numbers of seconds"
+            )));
+        }
+        table.push(secs);
+    }
+    if table.is_empty() {
+        return Err(Refusal(format!("{flag} is empty")));
+    }
+    Ok(table)
+}
+
 fn parse_common(args: &[String], mut index: usize, opts: &mut Options) -> Result<usize, Refusal> {
     while index < args.len() {
         let arg = args[index].clone();
@@ -57,18 +104,11 @@ fn parse_common(args: &[String], mut index: usize, opts: &mut Options) -> Result
             "--config-file" => opts.config_file = need(args, &mut index, &arg)?,
             "--ready-timeout-secs" => {
                 let value = need(args, &mut index, &arg)?;
-                opts.ready_timeout = Duration::from_secs_f64(
-                    value
-                        .parse::<f64>()
-                        .map_err(|_| Refusal("--ready-timeout-secs must be a number".into()))?,
-                );
+                opts.ready_timeout = parse_duration_seconds(&arg, &value)?;
             }
             "--straggler-wait-secs" => {
                 let value = need(args, &mut index, &arg)?;
-                let secs = value
-                    .parse::<f64>()
-                    .map_err(|_| Refusal("--straggler-wait-secs must be a number".into()))?;
-                opts.straggler_wait = Duration::from_secs_f64(secs.clamp(0.0, 5.0));
+                opts.straggler_wait = parse_straggler_wait(&arg, &value)?;
             }
             "--cgroup-procs-file" => {
                 opts.cgroup_procs_file = Some(PathBuf::from(need(args, &mut index, &arg)?));
@@ -105,21 +145,7 @@ fn parse_common(args: &[String], mut index: usize, opts: &mut Options) -> Result
             }
             "--backoff-seconds" => {
                 let value = need(args, &mut index, &arg)?;
-                let mut table = Vec::new();
-                for part in value.split(',') {
-                    if part.trim().is_empty() {
-                        continue;
-                    }
-                    table.push(
-                        part.trim()
-                            .parse::<f64>()
-                            .map_err(|_| Refusal("--backoff-seconds must be a list".into()))?,
-                    );
-                }
-                if table.is_empty() {
-                    return Err(Refusal("--backoff-seconds is empty".into()));
-                }
-                opts.backoff = table;
+                opts.backoff = parse_backoff_seconds(&arg, &value)?;
             }
             other => return Err(Refusal(format!("unknown option {other:?}"))),
         }
@@ -162,39 +188,18 @@ fn parse_session(args: &[String]) -> Result<session::SessionOptions, Refusal> {
             "--config-file" => opts.config_file = need(args, &mut index, &arg)?,
             "--ready-timeout-secs" => {
                 let value = need(args, &mut index, &arg)?;
-                opts.ready_timeout = Duration::from_secs_f64(
-                    value
-                        .parse::<f64>()
-                        .map_err(|_| Refusal("--ready-timeout-secs must be a number".into()))?,
-                );
+                opts.ready_timeout = parse_duration_seconds(&arg, &value)?;
             }
             "--straggler-wait-secs" => {
                 let value = need(args, &mut index, &arg)?;
-                let secs = value
-                    .parse::<f64>()
-                    .map_err(|_| Refusal("--straggler-wait-secs must be a number".into()))?;
-                opts.straggler_wait = Duration::from_secs_f64(secs.clamp(0.0, 5.0));
+                opts.straggler_wait = parse_straggler_wait(&arg, &value)?;
             }
             "--cgroup-procs-file" => {
                 opts.cgroup_procs_file = Some(PathBuf::from(need(args, &mut index, &arg)?));
             }
             "--backoff-seconds" => {
                 let value = need(args, &mut index, &arg)?;
-                let mut table = Vec::new();
-                for part in value.split(',') {
-                    if part.trim().is_empty() {
-                        continue;
-                    }
-                    table.push(
-                        part.trim()
-                            .parse::<f64>()
-                            .map_err(|_| Refusal("--backoff-seconds must be a list".into()))?,
-                    );
-                }
-                if table.is_empty() {
-                    return Err(Refusal("--backoff-seconds is empty".into()));
-                }
-                opts.backoff = table;
+                opts.backoff = parse_backoff_seconds(&arg, &value)?;
             }
             "--session-uid" | "--session-group" | "--session-cgroup" | "--session-unit"
             | "--runner-socket" => {

@@ -386,7 +386,7 @@ fn role_changes_promote_login_and_guard_the_last_admin() {
     let refused = device
         .set_role(ADMIN_ID, ADMIN_ID, ROLE_USER)
         .expect_err("last admin");
-    assert!(refused.0.contains("last admin"), "{}", refused.0);
+    assert_eq!(refused.0, "the last admin profile cannot be demoted");
     assert_eq!(
         device
             .user_by_id(ADMIN_ID)
@@ -400,7 +400,111 @@ fn role_changes_promote_login_and_guard_the_last_admin() {
     let refused = device
         .set_role(USER_ID, ADMIN_ID, ROLE_USER)
         .expect_err("actor");
-    assert!(refused.0.contains("only an admin"), "{}", refused.0);
+    assert_eq!(refused.0, "only an admin may change a profile role");
+}
+
+#[test]
+fn delete_user_enforces_actor_target_ownership_and_last_admin_in_transaction() {
+    let root = scratch("delete-policy");
+    let path = Device::path_for(&root);
+    Device::create(&path, &[], &passcode_users(), NOW).expect("create");
+    let mut device = Device::open(&path).expect("open");
+    let missing = "33333333-3333-4333-8333-333333333333";
+
+    let refused = device
+        .delete_user(missing, USER_ID, NOW)
+        .expect_err("missing actor");
+    assert_eq!(refused.0, format!("no profile matches {missing:?}"));
+    let refused = device
+        .delete_user(ADMIN_ID, missing, NOW)
+        .expect_err("missing target");
+    assert_eq!(refused.0, format!("no profile matches {missing:?}"));
+    let refused = device
+        .delete_user(USER_ID, ADMIN_ID, NOW)
+        .expect_err("non-admin deleting another profile");
+    assert_eq!(refused.0, "a user may only delete their own profile");
+    let refused = device
+        .delete_user(ADMIN_ID, ADMIN_ID, NOW)
+        .expect_err("last admin deleting itself");
+    assert_eq!(refused.0, "the last admin profile cannot be deleted");
+
+    assert!(device.user_by_id(ADMIN_ID).expect("admin").is_some());
+    assert!(device.user_by_id(USER_ID).expect("user").is_some());
+    assert!(device
+        .pending_profile_cleanups()
+        .expect("cleanups")
+        .is_empty());
+
+    device
+        .delete_user(USER_ID, USER_ID, NOW)
+        .expect("self delete");
+    assert!(device.user_by_id(USER_ID).expect("user").is_none());
+    let pending = device.pending_profile_cleanups().expect("pending");
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].profile_id, USER_ID);
+
+    let refused = device
+        .delete_user(ADMIN_ID, ADMIN_ID, NOW)
+        .expect_err("last admin after user deletion");
+    assert_eq!(refused.0, "the last admin profile cannot be deleted");
+    assert!(device.user_by_id(ADMIN_ID).expect("admin").is_some());
+    assert_eq!(device.pending_profile_cleanups().expect("pending").len(), 1);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn role_changes_preserve_exact_refusals_and_last_admin_protection() {
+    let root = scratch("role-policy");
+    let path = Device::path_for(&root);
+    let users = vec![
+        NewUser::imported_admin(ADMIN_ID, "Alpha", "dog", NOW),
+        NewUser::imported_user(USER_ID, "Beta", "cat", NOW),
+    ];
+    Device::create(&path, &[], &users, NOW).expect("create");
+    let mut device = Device::open(&path).expect("open");
+    let missing = "33333333-3333-4333-8333-333333333333";
+
+    let refused = device
+        .set_role(ADMIN_ID, USER_ID, "superuser")
+        .expect_err("invalid role");
+    assert_eq!(refused.0, "the role \"superuser\" is not admin or user");
+    let refused = device
+        .set_role(missing, USER_ID, ROLE_ADMIN)
+        .expect_err("missing actor");
+    assert_eq!(refused.0, format!("no profile matches {missing:?}"));
+    let refused = device
+        .set_role(ADMIN_ID, missing, ROLE_ADMIN)
+        .expect_err("missing target");
+    assert_eq!(refused.0, format!("no profile matches {missing:?}"));
+    let refused = device
+        .set_role(USER_ID, USER_ID, ROLE_ADMIN)
+        .expect_err("non-admin actor");
+    assert_eq!(refused.0, "only an admin may change a profile role");
+    let refused = device
+        .set_role(ADMIN_ID, ADMIN_ID, ROLE_ADMIN)
+        .expect_err("unchanged role");
+    assert_eq!(refused.0, "the profile already has that role");
+    let refused = device
+        .set_role(ADMIN_ID, ADMIN_ID, ROLE_USER)
+        .expect_err("last admin demotion");
+    assert_eq!(refused.0, "the last admin profile cannot be demoted");
+    assert_eq!(
+        device
+            .user_by_id(ADMIN_ID)
+            .expect("read")
+            .expect("admin")
+            .role,
+        ROLE_ADMIN
+    );
+    assert_eq!(
+        device
+            .user_by_id(USER_ID)
+            .expect("read")
+            .expect("user")
+            .role,
+        ROLE_USER
+    );
+    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]

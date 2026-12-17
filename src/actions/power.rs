@@ -23,11 +23,8 @@ pub(super) fn power(
                 "the Guest profile cannot power the device".to_string(),
             ));
         }
-        // A permanent session: the authoritative device role decides.
-        // Kiosk is a session-scoped override owned by the kiosk slice;
-        // until that state exists the permanent role
-        // is the only authority, and a client-supplied role is never
-        // trusted.
+        // A permanent session: the authoritative device role decides;
+        // a client-supplied role is never trusted.
         source => {
             let user = device
                 .user_by_id(source)?

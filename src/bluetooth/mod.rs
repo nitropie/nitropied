@@ -3,7 +3,7 @@
 //! The reducer is platform independent and ported from
 //! `deps/es-de/es-core/src/bluetooth/BluetoothState.cpp`, so the frontend the
 //! daemon replaces keeps the same classification, ordering and error text. The
-//! async BlueZ worker that feeds it lives in a later slice.
+//! async BlueZ worker that feeds it lives in the `worker` module.
 
 mod bus;
 mod cleanup;

@@ -5,7 +5,7 @@
 //! `deps/es-de/es-core/src/wifi/WifiState.cpp`, so the frontend the daemon
 //! replaces keeps the same SSID handling, classification, ordering, passphrase
 //! validation and error text. The async wpa_supplicant worker that feeds it
-//! lives in a later slice.
+//! lives in the `worker` module.
 
 mod bus;
 mod cleanup;

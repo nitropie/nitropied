@@ -66,9 +66,9 @@ Recorded exceptions, not to grow:
 
 - files: `wifi/core.rs`, `bluetooth/worker.rs`, `wifi/worker.rs`,
   `protocol.rs`, `ctl.rs`, `runner.rs`, `config.rs` and `device/users.rs`;
-- functions: `wifi/core.rs` `handle_reply`, `ctl.rs` `parse`, `wifi/worker.rs`
-  `run_worker` and `execute_call`, `supervisor/startup.rs` `new` and
-  `supervisor/child.rs` `parse_live_request`.
+- functions: `wifi/worker.rs` `run_worker` and `execute_call`,
+  `supervisor/startup.rs` `new` and `supervisor/child.rs`
+  `parse_live_request`.
 
 New code goes to a new module rather than into one of these files.
 

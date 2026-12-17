@@ -17,7 +17,6 @@
 //! from Python's `hashlib.pbkdf2_hmac`, which is an independent implementation
 //! of the same standard, so a test that passes proves interoperability, not
 //! merely self-consistency.
-#![allow(dead_code)] // the login and kiosk gates consume verify in the lifecycle slice
 
 use crate::error::Refusal;
 use std::io::Read;

@@ -603,7 +603,9 @@ fn delete_user_enforces_ownership_and_the_last_admin_guard() {
     let mut value = request("delete-user", USER_ID);
     value["targetUserId"] = json!(ADMIN_ID);
     match perform(&envelope(value), USER_ID, &context) {
-        Err(ActionError::Refused(message)) => assert!(message.contains("own profile"), "{message}"),
+        Err(ActionError::Refused(message)) => {
+            assert_eq!(message, "a user may only delete their own profile")
+        }
         other => panic!("cross-user delete must be refused: {other:?}"),
     }
 
@@ -612,7 +614,7 @@ fn delete_user_enforces_ownership_and_the_last_admin_guard() {
     value["targetUserId"] = json!(ADMIN_ID);
     match perform(&envelope(value), ADMIN_ID, &context) {
         Err(ActionError::Refused(message)) => {
-            assert!(message.contains("passcode is required"), "{message}")
+            assert_eq!(message, "the admin passcode is required")
         }
         other => panic!("an admin delete without a passcode must be refused: {other:?}"),
     }
@@ -620,9 +622,7 @@ fn delete_user_enforces_ownership_and_the_last_admin_guard() {
     value["targetUserId"] = json!(ADMIN_ID);
     value["passcode"] = json!("000000");
     match perform(&envelope(value), ADMIN_ID, &context) {
-        Err(ActionError::Refused(message)) => {
-            assert!(message.contains("wrong passcode"), "{message}")
-        }
+        Err(ActionError::Refused(message)) => assert_eq!(message, "wrong passcode"),
         other => panic!("an admin delete with a wrong passcode must be refused: {other:?}"),
     }
 
@@ -631,7 +631,9 @@ fn delete_user_enforces_ownership_and_the_last_admin_guard() {
     value["targetUserId"] = json!(ADMIN_ID);
     value["passcode"] = json!(PASSCODE);
     match perform(&envelope(value), ADMIN_ID, &context) {
-        Err(ActionError::Refused(message)) => assert!(message.contains("last admin"), "{message}"),
+        Err(ActionError::Refused(message)) => {
+            assert_eq!(message, "the last admin profile cannot be deleted")
+        }
         other => panic!("last admin delete must be refused: {other:?}"),
     }
     assert!(fixture.profile_dir(ADMIN_ID).exists());
@@ -642,7 +644,7 @@ fn delete_user_enforces_ownership_and_the_last_admin_guard() {
     value["passcode"] = json!("123456");
     match perform(&envelope(value), USER_ID, &context) {
         Err(ActionError::Refused(message)) => {
-            assert!(message.contains("only an admin"), "{message}")
+            assert_eq!(message, "only an admin may re-authenticate a deletion")
         }
         other => panic!("a user-supplied delete passcode must be refused: {other:?}"),
     }
@@ -689,6 +691,103 @@ fn delete_user_enforces_ownership_and_the_last_admin_guard() {
 }
 
 #[test]
+fn delete_user_refusals_preserve_exact_messages_and_guest_guard() {
+    let fixture = Fixture::new("delete-policy");
+    fixture.with_users(&[admin(), user()]);
+    let runner = Recorder::new(vec![]);
+    let context = fixture.context(&runner);
+    let missing = "33333333-3333-4333-8333-333333333333";
+
+    let mut value = request("delete-user", ADMIN_ID);
+    value["targetUserId"] = json!(domain::GUEST_PROFILE_ID);
+    value["passcode"] = json!(PASSCODE);
+    match perform(&envelope(value), ADMIN_ID, &context) {
+        Err(ActionError::Refused(message)) => {
+            assert_eq!(message, "the Guest profile is not a deletable profile")
+        }
+        other => panic!("deleting Guest must be refused: {other:?}"),
+    }
+
+    let mut value = request("delete-user", ADMIN_ID);
+    value["targetUserId"] = json!(missing);
+    value["passcode"] = json!(PASSCODE);
+    match perform(&envelope(value), ADMIN_ID, &context) {
+        Err(ActionError::Refused(message)) => assert_eq!(message, "no such profile"),
+        other => panic!("deleting an unknown target must be refused: {other:?}"),
+    }
+
+    let mut value = request("delete-user", missing);
+    value["targetUserId"] = json!(USER_ID);
+    match perform(&envelope(value), missing, &context) {
+        Err(ActionError::Refused(message)) => assert_eq!(message, "no such profile"),
+        other => panic!("an unknown actor must be refused: {other:?}"),
+    }
+
+    let mut value = request("delete-user", USER_ID);
+    value["targetUserId"] = json!(ADMIN_ID);
+    match perform(&envelope(value), USER_ID, &context) {
+        Err(ActionError::Refused(message)) => {
+            assert_eq!(message, "a user may only delete their own profile")
+        }
+        other => panic!("a non-admin cross-profile delete must be refused: {other:?}"),
+    }
+
+    let mut value = request("delete-user", ADMIN_ID);
+    value["targetUserId"] = json!(ADMIN_ID);
+    value["passcode"] = json!(PASSCODE);
+    match perform(&envelope(value), ADMIN_ID, &context) {
+        Err(ActionError::Refused(message)) => {
+            assert_eq!(message, "the last admin profile cannot be deleted")
+        }
+        other => panic!("the last admin delete must be refused: {other:?}"),
+    }
+
+    let device = Device::open(&fixture.database()).expect("open");
+    assert!(device.user_by_id(ADMIN_ID).expect("admin").is_some());
+    assert!(device.user_by_id(USER_ID).expect("user").is_some());
+    assert!(device
+        .pending_profile_cleanups()
+        .expect("cleanups")
+        .is_empty());
+}
+
+#[test]
+fn delete_user_keeps_database_failures_fatal() {
+    let fixture = Fixture::new("delete-fatal");
+    fixture.with_users(&[admin(), user()]);
+    let runner = Recorder::new(vec![]);
+    let context = fixture.context(&runner);
+    let connection = rusqlite::Connection::open(fixture.database()).expect("raw");
+    connection
+        .execute_batch(
+            "CREATE TRIGGER fail_cleanup_insert BEFORE INSERT ON pending_profile_cleanups
+             BEGIN SELECT RAISE(ABORT, 'injected cleanup failure'); END;",
+        )
+        .expect("trigger");
+    drop(connection);
+
+    let mut value = request("delete-user", ADMIN_ID);
+    value["targetUserId"] = json!(USER_ID);
+    value["passcode"] = json!(PASSCODE);
+    match perform(&envelope(value), ADMIN_ID, &context) {
+        Err(ActionError::Fatal(Refusal(message))) => {
+            assert!(
+                message.contains("cannot record the profile cleanup"),
+                "{message}"
+            );
+            assert!(message.contains("injected cleanup failure"), "{message}");
+        }
+        other => panic!("an infrastructure failure must stay fatal: {other:?}"),
+    }
+    let device = Device::open(&fixture.database()).expect("open");
+    assert!(device.user_by_id(USER_ID).expect("user").is_some());
+    assert!(device
+        .pending_profile_cleanups()
+        .expect("cleanups")
+        .is_empty());
+}
+
+#[test]
 fn update_user_role_is_admin_only_and_guards_the_last_admin() {
     let fixture = Fixture::new("role");
     fixture.with_users(&[admin(), user()]);
@@ -701,7 +800,7 @@ fn update_user_role_is_admin_only_and_guards_the_last_admin() {
     value["role"] = json!("admin");
     match perform(&envelope(value), USER_ID, &context) {
         Err(ActionError::Refused(message)) => {
-            assert!(message.contains("only an admin"), "{message}")
+            assert_eq!(message, "only an admin may change a profile role")
         }
         other => panic!("a user role change must be refused: {other:?}"),
     }
@@ -726,7 +825,7 @@ fn update_user_role_is_admin_only_and_guards_the_last_admin() {
     value["role"] = json!("admin");
     match perform(&envelope(value), ADMIN_ID, &context) {
         Err(ActionError::Refused(message)) => {
-            assert!(message.contains("already has that role"), "{message}")
+            assert_eq!(message, "the profile already has that role")
         }
         other => panic!("a no-op role change must be refused, not fatal: {other:?}"),
     }
@@ -751,7 +850,9 @@ fn update_user_role_is_admin_only_and_guards_the_last_admin() {
     value["targetUserId"] = json!(ADMIN_ID);
     value["role"] = json!("user");
     match perform(&envelope(value), ADMIN_ID, &context) {
-        Err(ActionError::Refused(message)) => assert!(message.contains("last admin"), "{message}"),
+        Err(ActionError::Refused(message)) => {
+            assert_eq!(message, "the last admin profile cannot be demoted")
+        }
         other => panic!("last admin demotion must be refused: {other:?}"),
     }
 }
