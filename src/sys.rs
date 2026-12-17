@@ -4,7 +4,7 @@
 //! module only see safe wrappers. The crate root carries
 //! `#![deny(unsafe_code)]` with `#[allow(unsafe_code)]` on this module.
 
-use std::ffi::CString;
+use std::ffi::{CStr, CString};
 use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::io::RawFd;
@@ -89,6 +89,11 @@ pub fn getegid() -> u32 {
     unsafe { libc::getegid() }
 }
 
+/// Returns the current process's supplementary group ids.
+///
+/// Safety: the first `getgroups` call passes a null pointer with count 0 to
+/// query the size; the second passes a buffer of exactly that kernel-returned
+/// count, and the result is truncated to the number of entries written.
 pub fn getgroups() -> io::Result<Vec<u32>> {
     let count = unsafe { libc::getgroups(0, std::ptr::null_mut()) };
     if count < 0 {
@@ -537,6 +542,53 @@ pub fn read_fd(fd: RawFd, buf: &mut [u8]) -> io::Result<usize> {
         Err(io::Error::last_os_error())
     } else {
         Ok(rc as usize)
+    }
+}
+
+/// Returns the IPv4 address of `name`, or `None` when the interface is
+/// missing, has no IPv4 address, or the name is empty or contains a NUL byte.
+///
+/// Safety: `getifaddrs` returns `0` only after writing a valid head pointer
+/// for a heap-allocated linked list owned by the caller. Each `ifa_next` is
+/// either null or points to a live element of that same list, and each
+/// `ifa_name`/`ifa_addr` is either null or points to memory owned by that
+/// list until `freeifaddrs`. Every dereference checks null first; `ifa_name`
+/// is read as a NUL-terminated C string only while the list is alive; and
+/// `ifa_addr` is cast to `sockaddr_in` only after its `sa_family` is checked
+/// to be `AF_INET`, so the cast pointer addresses a valid IPv4 address. The
+/// list is released exactly once by `freeifaddrs` on every path after a
+/// successful `getifaddrs`.
+pub(crate) fn interface_ipv4(name: &str) -> Option<String> {
+    if name.is_empty() || name.as_bytes().contains(&0) {
+        return None;
+    }
+    let wanted = name.as_bytes();
+    unsafe {
+        let mut addresses: *mut libc::ifaddrs = std::ptr::null_mut();
+        if libc::getifaddrs(&mut addresses) < 0 {
+            return None;
+        }
+
+        let mut result = None;
+        let mut cursor = addresses;
+        while !cursor.is_null() {
+            let entry = &*cursor;
+            if !entry.ifa_addr.is_null() && !entry.ifa_name.is_null() {
+                let interface = CStr::from_ptr(entry.ifa_name);
+                let family = (*entry.ifa_addr).sa_family as i32;
+                if family == libc::AF_INET && interface.to_bytes() == wanted {
+                    let address = &*(entry.ifa_addr as *const libc::sockaddr_in);
+                    result = Some(
+                        std::net::Ipv4Addr::from(u32::from_be(address.sin_addr.s_addr)).to_string(),
+                    );
+                    break;
+                }
+            }
+            cursor = entry.ifa_next;
+        }
+
+        libc::freeifaddrs(addresses);
+        result
     }
 }
 

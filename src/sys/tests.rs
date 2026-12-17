@@ -1,4 +1,6 @@
-use super::{scrub_optional_string, scrub_string, write_json_document, zeroize_volatile};
+use super::{
+    interface_ipv4, scrub_optional_string, scrub_string, write_json_document, zeroize_volatile,
+};
 use std::io::{self, Write};
 
 #[test]
@@ -63,4 +65,22 @@ fn the_previous_multi_piece_style_put_the_prefix_on_its_own_write() {
     assert!(writer.writes.len() > 1, "writes: {:?}", writer.writes);
     assert_eq!(writer.writes[0].as_slice(), b"{\"event\":\"");
     assert!(writer.writes[0].len() < 20);
+}
+
+#[test]
+fn interface_ipv4_finds_the_loopback_interface() {
+    let address = interface_ipv4("lo").or_else(|| interface_ipv4("lo0"));
+    assert_eq!(
+        address.as_deref(),
+        Some("127.0.0.1"),
+        "the loopback interface has the IPv4 loopback address"
+    );
+}
+
+#[test]
+fn interface_ipv4_refuses_missing_and_invalid_names() {
+    assert_eq!(interface_ipv4("nitropie-no-such-interface"), None);
+    assert_eq!(interface_ipv4(""), None);
+    assert_eq!(interface_ipv4("lo\0suffix"), None);
+    assert_eq!(interface_ipv4("\0"), None);
 }

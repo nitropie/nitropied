@@ -14,9 +14,8 @@
 
 use super::bus::connect_bus;
 use super::cleanup::clear_all_networks_until;
-use super::types::{
-    Ipv4Resolver, RfkillEvent, SnapshotSink, WifiCommand, WifiControl, RFKILL_TYPE_WLAN,
-};
+use super::rfkill::{Rfkill, RfkillDrain, RFKILL_PATH};
+use super::types::{Ipv4Resolver, SnapshotSink, WifiCommand, WifiControl};
 use crate::sys::log_event;
 use crate::wifi::core::{
     Call, Core, CoreEvent, Effect, PskValue, ReplyValue, SignalEvent, Token, WifiProperties,
@@ -25,8 +24,6 @@ use crate::wifi::core::{
 };
 use crate::wifi::state::WifiSnapshot;
 use std::collections::{BTreeMap, HashMap};
-use std::os::unix::fs::OpenOptionsExt;
-use std::os::unix::io::AsRawFd;
 use std::pin::Pin;
 use std::sync::{Arc, RwLock};
 use std::thread::JoinHandle;
@@ -39,48 +36,13 @@ pub const MAX_COMMANDS: usize = 32;
 pub const DBUS_TIMEOUT: Duration = Duration::from_secs(10);
 
 const SERVICE_NO_ANSWER: &str = "The Wi-Fi service did not answer";
-const RFKILL_PATH: &str = "/dev/rfkill";
-const RFKILL_OP_CHANGE_ALL: u8 = 3;
-const RFKILL_EVENT_SIZE: usize = 8;
 
 /// The real resolver, reading `getifaddrs` once per poll.
 pub struct SystemIpv4;
 
 impl Ipv4Resolver for SystemIpv4 {
-    #[allow(unsafe_code)]
     fn resolve(&self, interface: &str) -> Option<String> {
-        if interface.is_empty() {
-            return None;
-        }
-
-        unsafe {
-            let mut addresses: *mut libc::ifaddrs = std::ptr::null_mut();
-            if libc::getifaddrs(&mut addresses) < 0 {
-                return None;
-            }
-
-            let mut result = None;
-            let mut cursor = addresses;
-            while !cursor.is_null() {
-                let entry = &*cursor;
-                if !entry.ifa_addr.is_null() && !entry.ifa_name.is_null() {
-                    let name = std::ffi::CStr::from_ptr(entry.ifa_name);
-                    let family = (*entry.ifa_addr).sa_family as i32;
-                    if family == libc::AF_INET && name.to_bytes() == interface.as_bytes() {
-                        let address = &*(entry.ifa_addr as *const libc::sockaddr_in);
-                        result = Some(
-                            std::net::Ipv4Addr::from(u32::from_be(address.sin_addr.s_addr))
-                                .to_string(),
-                        );
-                        break;
-                    }
-                }
-                cursor = entry.ifa_next;
-            }
-
-            libc::freeifaddrs(addresses);
-            result
-        }
+        crate::sys::interface_ipv4(interface)
     }
 }
 
@@ -188,187 +150,6 @@ impl Drop for WifiWorker {
             let _ = thread.join();
         }
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum RfkillWatchMode {
-    Watch,
-    Disabled,
-}
-
-pub(crate) fn rfkill_watch_mode(metadata: &std::fs::Metadata) -> RfkillWatchMode {
-    if metadata.is_file() {
-        RfkillWatchMode::Disabled
-    } else {
-        RfkillWatchMode::Watch
-    }
-}
-
-pub(crate) fn rfkill_change_all_bytes(powered: bool) -> [u8; RFKILL_EVENT_SIZE] {
-    let mut bytes = [0u8; RFKILL_EVENT_SIZE];
-    bytes[4] = RFKILL_TYPE_WLAN;
-    bytes[5] = RFKILL_OP_CHANGE_ALL;
-    bytes[6] = if powered { 0 } else { 1 };
-    bytes
-}
-
-pub(crate) fn parse_rfkill_event(bytes: &[u8]) -> Option<RfkillEvent> {
-    if bytes.len() != RFKILL_EVENT_SIZE {
-        return None;
-    }
-    Some(RfkillEvent {
-        idx: u32::from_ne_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]),
-        kind: bytes[4],
-        op: bytes[5],
-        soft: bytes[6],
-        hard: bytes[7],
-    })
-}
-
-#[derive(Default)]
-struct RfkillDrain {
-    events: Vec<RfkillEvent>,
-    ended: bool,
-}
-
-struct Rfkill {
-    source: Option<tokio::io::unix::AsyncFd<std::fs::File>>,
-    file: Option<std::fs::File>,
-}
-
-impl Rfkill {
-    fn open(path: &str) -> Option<Self> {
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
-            .open(path)
-            .ok()?;
-        let mode = rfkill_watch_mode(&file.metadata().ok()?);
-        match mode {
-            RfkillWatchMode::Disabled => Some(Self {
-                source: None,
-                file: Some(file),
-            }),
-            RfkillWatchMode::Watch => match register_rfkill(file) {
-                Ok(source) => Some(Self {
-                    source: Some(source),
-                    file: None,
-                }),
-                Err(error) => {
-                    log_event("wifi-rfkill", &format!("could not watch {path}: {error}"));
-                    None
-                }
-            },
-        }
-    }
-
-    fn writable(&self) -> Option<&std::fs::File> {
-        match (&self.source, &self.file) {
-            (Some(source), _) => Some(source.get_ref()),
-            (_, Some(file)) => Some(file),
-            _ => None,
-        }
-    }
-
-    #[allow(unsafe_code)]
-    fn write_event(&self, powered: bool) -> Result<(), String> {
-        let Some(file) = self.writable() else {
-            return Err("the Wi-Fi radio state could not be changed".to_string());
-        };
-        let bytes = rfkill_change_all_bytes(powered);
-        let written = unsafe {
-            libc::write(
-                file.as_raw_fd(),
-                bytes.as_ptr() as *const libc::c_void,
-                bytes.len(),
-            )
-        };
-        if written == bytes.len() as isize {
-            Ok(())
-        } else {
-            Err(format!(
-                "the Wi-Fi radio state could not be changed: {}",
-                std::io::Error::last_os_error()
-            ))
-        }
-    }
-
-    async fn next_events(&mut self) -> RfkillDrain {
-        let Some(source) = &self.source else {
-            return RfkillDrain::default();
-        };
-        loop {
-            let mut guard = match source.readable().await {
-                Ok(guard) => guard,
-                Err(_) => {
-                    return RfkillDrain {
-                        events: Vec::new(),
-                        ended: true,
-                    }
-                }
-            };
-            match guard.try_io(|inner| drain_rfkill(inner.get_ref())) {
-                Ok(Ok(drain)) => return drain,
-                Ok(Err(_)) => {
-                    return RfkillDrain {
-                        events: Vec::new(),
-                        ended: true,
-                    }
-                }
-                Err(_) => continue,
-            }
-        }
-    }
-}
-
-#[allow(unsafe_code)]
-fn register_rfkill(
-    file: std::fs::File,
-) -> std::io::Result<tokio::io::unix::AsyncFd<std::fs::File>> {
-    unsafe { tokio::io::unix::AsyncFd::register(file) }.map_err(std::io::Error::from)
-}
-
-#[allow(unsafe_code)]
-fn drain_rfkill(file: &std::fs::File) -> std::io::Result<RfkillDrain> {
-    let mut drain = RfkillDrain::default();
-    loop {
-        let mut buffer = [0u8; RFKILL_EVENT_SIZE];
-        let count = unsafe {
-            libc::read(
-                file.as_raw_fd(),
-                buffer.as_mut_ptr() as *mut libc::c_void,
-                buffer.len(),
-            )
-        };
-
-        if count == RFKILL_EVENT_SIZE as isize {
-            if let Some(event) = parse_rfkill_event(&buffer) {
-                drain.events.push(event);
-            }
-            continue;
-        }
-        if count == 0 {
-            drain.ended = true;
-            break;
-        }
-        if count < 0 {
-            let error = std::io::Error::last_os_error();
-            if error.kind() == std::io::ErrorKind::WouldBlock {
-                if drain.events.is_empty() && !drain.ended {
-                    return Err(error);
-                }
-                break;
-            }
-            log_event(
-                "wifi-rfkill",
-                &format!("could not read the rfkill event: {error}"),
-            );
-            break;
-        }
-        break;
-    }
-    Ok(drain)
 }
 
 async fn proxy(
@@ -975,7 +756,7 @@ async fn run_worker<S: SnapshotSink>(
         let deadline = timers.next();
         let watched = rfkill
             .as_ref()
-            .map(|rfkill| rfkill.source.is_some())
+            .map(|rfkill| rfkill.watched())
             .unwrap_or(false);
 
         tokio::select! {
@@ -1055,72 +836,6 @@ mod tests {
             std::env::temp_dir().join(format!("nitropie-wifi-{}-{name}", std::process::id()));
         std::fs::write(&path, contents).expect("write the temporary file");
         path
-    }
-
-    #[test]
-    fn a_regular_rfkill_file_is_not_watched() {
-        let path = temporary_file("rfkill-regular", b"");
-        let metadata = std::fs::metadata(&path).expect("metadata");
-        assert_eq!(
-            rfkill_watch_mode(&metadata),
-            RfkillWatchMode::Disabled,
-            "a regular file must not be watched: epoll would spin on the always-ready EOF"
-        );
-        let _ = std::fs::remove_file(&path);
-    }
-
-    #[test]
-    fn the_rfkill_change_all_event_targets_the_wlan_radio() {
-        assert_eq!(RFKILL_TYPE_WLAN, 1);
-        assert_eq!(
-            rfkill_change_all_bytes(true),
-            [0, 0, 0, 0, 1, 3, 0, 0],
-            "CHANGE_ALL for WLAN with soft unblocked"
-        );
-        assert_eq!(
-            rfkill_change_all_bytes(false),
-            [0, 0, 0, 0, 1, 3, 1, 0],
-            "CHANGE_ALL for WLAN with a soft block"
-        );
-    }
-
-    #[test]
-    fn rfkill_events_keep_the_kernel_layout() {
-        let event = parse_rfkill_event(&rfkill_change_all_bytes(false)).expect("an event");
-        assert_eq!(
-            event,
-            RfkillEvent {
-                idx: 0,
-                kind: RFKILL_TYPE_WLAN,
-                op: RFKILL_OP_CHANGE_ALL,
-                soft: 1,
-                hard: 0,
-            }
-        );
-        assert!(parse_rfkill_event(&[0; RFKILL_EVENT_SIZE - 1]).is_none());
-    }
-
-    #[test]
-    fn a_regular_rfkill_file_reaches_eof_and_stops() {
-        let mut contents = Vec::new();
-        contents.extend_from_slice(&rfkill_change_all_bytes(true));
-        let mut bluetooth = rfkill_change_all_bytes(false);
-        bluetooth[4] = 2;
-        contents.extend_from_slice(&bluetooth);
-
-        let path = temporary_file("rfkill-drain", &contents);
-        let file = std::fs::File::open(&path).expect("open");
-        let drain = drain_rfkill(&file).expect("drain");
-
-        assert_eq!(drain.events.len(), 2);
-        assert_eq!(drain.events[0].kind, RFKILL_TYPE_WLAN);
-        assert_eq!(drain.events[0].soft, 0);
-        assert_eq!(drain.events[1].kind, 2);
-        assert!(
-            drain.ended,
-            "a regular file reaches EOF and must not stay watched"
-        );
-        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

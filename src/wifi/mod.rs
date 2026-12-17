@@ -10,6 +10,7 @@
 mod bus;
 mod cleanup;
 pub(crate) mod core;
+mod rfkill;
 pub mod state;
 mod types;
 pub mod worker;

@@ -1763,17 +1763,21 @@ impl RfkillFixture {
         event[5] = 2;
         event[6] = if powered { 0 } else { 1 };
         event[7] = if hard_blocked { 1 } else { 0 };
-        let written =
-            unsafe { libc::write(writer.as_raw_fd(), event.as_ptr() as *const libc::c_void, 8) };
-        assert_eq!(written, 8, "the rfkill event must be written");
+        let mut handle = writer;
+        handle
+            .write_all(&event)
+            .expect("the rfkill event must be written");
     }
 }
 
 fn make_fifo(path: &Path) -> std::fs::File {
-    let encoded =
-        std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).expect("fifo path without NUL");
-    let result = unsafe { libc::mkfifo(encoded.as_ptr(), 0o600) };
-    assert_eq!(result, 0, "create the rfkill fifo");
+    let status = Command::new("mkfifo")
+        .arg("-m")
+        .arg("600")
+        .arg(path)
+        .status()
+        .expect("run mkfifo");
+    assert!(status.success(), "create the rfkill fifo");
     std::fs::OpenOptions::new()
         .read(true)
         .write(true)
