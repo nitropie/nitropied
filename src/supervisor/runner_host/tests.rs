@@ -143,8 +143,8 @@ fn child_started_requires_the_plan_and_matching_nonce_and_source() {
         .session_child_started(4242, &nonce, "chooser", &facts)
         .expect_err("wrong source");
     assert_eq!(error.0, "the runner child does not match the plan");
-    assert!(supervisor.live.pid.is_none());
-    assert_eq!(supervisor.plan.as_ref().expect("plan").nonce, nonce);
+    assert!(supervisor.session.live.pid.is_none());
+    assert_eq!(supervisor.session.plan.as_ref().expect("plan").nonce, nonce);
     drop(supervisor);
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -168,8 +168,8 @@ fn child_started_requires_a_positive_pid_inside_the_session_cgroup() {
         .session_child_started(4242, &nonce, &id, &outside)
         .expect_err("outside cgroup");
     assert_eq!(error.0, "the runner child is outside the session cgroup");
-    assert!(supervisor.live.pid.is_none());
-    assert!(supervisor.plan.is_some());
+    assert!(supervisor.session.live.pid.is_none());
+    assert!(supervisor.session.plan.is_some());
     drop(supervisor);
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -189,10 +189,10 @@ fn child_started_sets_live_writes_starting_state_and_consumes_the_plan() {
     assert_eq!(started["source"], id);
     assert_eq!(started["nonce"], nonce);
     assert_eq!(
-        supervisor.live,
+        supervisor.session.live,
         live_authority_for(&Route::Profile(id.clone()), 4242, &nonce)
     );
-    assert!(supervisor.plan.is_none());
+    assert!(supervisor.session.plan.is_none());
     let state = protocol::read_state(&supervisor.ctx.session_root)
         .expect("state")
         .expect("starting state");
@@ -220,8 +220,11 @@ fn child_started_rejects_a_superseded_nonce() {
     let error =
         start_child(&mut supervisor, 4242, &old_nonce, &id, "/test.scope").expect_err("old nonce");
     assert_eq!(error.0, "the runner child does not match the plan");
-    assert_eq!(supervisor.plan.as_ref().expect("plan").nonce, new_nonce);
-    assert!(supervisor.live.pid.is_none());
+    assert_eq!(
+        supervisor.session.plan.as_ref().expect("plan").nonce,
+        new_nonce
+    );
+    assert!(supervisor.session.live.pid.is_none());
     drop(supervisor);
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -302,10 +305,10 @@ fn child_ready_clears_the_notice_and_resets_the_startup_attempt() {
         "2026-12-01T00:00:00Z",
     )
     .expect("notice");
-    supervisor.startup_attempt = 3;
+    supervisor.session.startup_attempt = 3;
     supervisor.session_child_ready(4242, &nonce).expect("ready");
     assert!(!notice.exists());
-    assert_eq!(supervisor.startup_attempt, 0);
+    assert_eq!(supervisor.session.startup_attempt, 0);
     protocol::write_notice(
         &supervisor.ctx.session_root,
         "start-failed",
@@ -314,13 +317,13 @@ fn child_ready_clears_the_notice_and_resets_the_startup_attempt() {
         "2026-12-01T00:00:01Z",
     )
     .expect("notice again");
-    supervisor.startup_attempt = 2;
+    supervisor.session.startup_attempt = 2;
     let again = supervisor
         .session_child_ready(4242, &nonce)
         .expect("second ready");
     assert_eq!(again["phase"], "running");
     assert!(notice.exists());
-    assert_eq!(supervisor.startup_attempt, 2);
+    assert_eq!(supervisor.session.startup_attempt, 2);
     drop(supervisor);
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -341,13 +344,16 @@ fn child_ready_notice_removal_failure_is_refused_and_retryable() {
         .session_child_ready(4242, &nonce)
         .expect_err("removal failure");
     assert_eq!(error.0, "the session notice could not be cleared");
-    assert!(supervisor.ready_nonce.is_none());
+    assert!(supervisor.session.ready_nonce.is_none());
     assert!(protocol::read_last(&supervisor.ctx.session_root)
         .expect("last")
         .is_none());
     std::fs::remove_dir(&notice).expect("remove notice directory");
     supervisor.session_child_ready(4242, &nonce).expect("retry");
-    assert_eq!(supervisor.ready_nonce.as_deref(), Some(nonce.as_str()));
+    assert_eq!(
+        supervisor.session.ready_nonce.as_deref(),
+        Some(nonce.as_str())
+    );
     assert!(protocol::read_last(&supervisor.ctx.session_root)
         .expect("last")
         .is_some());
@@ -362,7 +368,7 @@ fn child_ready_chooser_and_onboarding_clear_the_notice_and_reset_the_attempt() {
     supervisor.trust.session_cgroup = Some("/test.scope".to_string());
     let notice = supervisor.ctx.session_root.join(layout::NOTICE_FILE);
     for route in [Route::Chooser, Route::Onboarding] {
-        supervisor.live = rpc::LiveAuthority::default();
+        supervisor.session.live = rpc::LiveAuthority::default();
         let value = plan_route(&mut supervisor, route.clone());
         let nonce = value["sessionNonce"].as_str().expect("nonce").to_string();
         let source = match route {
@@ -379,11 +385,11 @@ fn child_ready_chooser_and_onboarding_clear_the_notice_and_reset_the_attempt() {
             "2026-12-01T00:00:00Z",
         )
         .expect("notice");
-        supervisor.startup_attempt = 2;
+        supervisor.session.startup_attempt = 2;
         let ready = supervisor.session_child_ready(4242, &nonce).expect("ready");
         assert!(ready["lastProfile"].is_null());
         assert!(!notice.exists());
-        assert_eq!(supervisor.startup_attempt, 0);
+        assert_eq!(supervisor.session.startup_attempt, 0);
     }
     drop(supervisor);
     let _ = std::fs::remove_dir_all(&root);
@@ -397,14 +403,10 @@ fn cleanup_deferred_queues_dedupes_and_returns_in_both_paths() {
     let victim = supervisor.ctx.derived.profiles_root.join("victim");
     std::fs::create_dir_all(&victim).expect("victim");
     let deferred = vec![victim.clone()];
-    supervisor
-        .apply_action_cleanup(&deferred)
-        .expect("first cleanup");
-    supervisor
-        .apply_action_cleanup(&deferred)
-        .expect("second cleanup");
+    supervisor.cleanup.queue(&deferred).expect("first cleanup");
+    supervisor.cleanup.queue(&deferred).expect("second cleanup");
     assert!(victim.exists());
-    assert_eq!(supervisor.deferred_cleanup, deferred);
+    assert_eq!(supervisor.cleanup.deferred, deferred);
     let normal = plan_route(&mut supervisor, Route::Chooser);
     assert_eq!(
         normal["cleanupPaths"],
@@ -417,7 +419,7 @@ fn cleanup_deferred_queues_dedupes_and_returns_in_both_paths() {
     assert!(paths.len() > 1);
     clear_marker(&root);
     runner::RunnerHost::runner_disconnected(&mut supervisor);
-    assert_eq!(supervisor.deferred_cleanup, deferred);
+    assert_eq!(supervisor.cleanup.deferred, deferred);
     drop(supervisor);
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -478,7 +480,11 @@ fn session_next_issues_a_plan_with_the_route_nonce_and_gates() {
     let nonce = value["sessionNonce"].as_str().expect("a nonce");
     assert_eq!(nonce.len(), 32);
     assert!(nonce.chars().all(|c| c.is_ascii_hexdigit()));
-    let plan = supervisor.plan.as_ref().expect("the outstanding plan");
+    let plan = supervisor
+        .session
+        .plan
+        .as_ref()
+        .expect("the outstanding plan");
     assert_eq!(plan.route, Route::Profile(id.clone()));
     assert_eq!(plan.nonce, nonce);
     assert_eq!(plan.source, id);
@@ -495,7 +501,7 @@ fn marker_set_returns_cleanup_only_and_drops_the_plan() {
     seed_admin(&mut supervisor);
     let id = supervisor.ctx.derived.profiles[0].id.clone();
     let _ = plan_route(&mut supervisor, Route::Profile(id));
-    assert!(supervisor.plan.is_some());
+    assert!(supervisor.session.plan.is_some());
     set_marker(&root);
     let before = runner_roots_snapshot(&root);
     let value = supervisor.session_next().expect("marker session next");
@@ -513,7 +519,7 @@ fn marker_set_returns_cleanup_only_and_drops_the_plan() {
     }
     assert_eq!(value["cleanupPaths"], runner_cleanup_paths(&supervisor));
     assert_eq!(value["cleanupRequired"], serde_json::json!(true));
-    assert!(supervisor.plan.is_none());
+    assert!(supervisor.session.plan.is_none());
     assert_eq!(runner_roots_snapshot(&root), before);
     drop(supervisor);
     let _ = std::fs::remove_dir_all(&root);
@@ -525,14 +531,14 @@ fn marker_is_reread_from_the_database_on_every_call() {
     let (mut supervisor, root) = temp_supervisor("next-marker-fresh");
     seed_admin(&mut supervisor);
     let id = supervisor.ctx.derived.profiles[0].id.clone();
-    supervisor.next_route = Some(Route::Profile(id));
+    supervisor.session.next_route = Some(Route::Profile(id));
     set_marker(&root);
     assert!(supervisor.session_next().expect("marked")["route"].is_null());
     clear_marker(&root);
     let value = supervisor.session_next().expect("cleared");
     assert_eq!(value["route"]["kind"], "profile");
     assert!(value["sessionNonce"].is_string());
-    assert!(supervisor.plan.is_some());
+    assert!(supervisor.session.plan.is_some());
     drop(supervisor);
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -548,7 +554,7 @@ fn marker_is_seen_after_a_reopen_from_disk() {
     let value = reopened.session_next().expect("marked after reopen");
     assert!(value["route"].is_null());
     assert!(value["sessionNonce"].is_null());
-    assert!(reopened.plan.is_none());
+    assert!(reopened.session.plan.is_none());
     drop(reopened);
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -593,11 +599,16 @@ fn session_next_refuses_while_a_child_is_live_without_state_change() {
     seed_admin(&mut supervisor);
     let value = plan_route(&mut supervisor, Route::Chooser);
     let nonce = value["sessionNonce"].as_str().expect("nonce").to_string();
-    supervisor.live = live_authority_for(&Route::Chooser, 4242, NONCE);
+    supervisor.session.live = live_authority_for(&Route::Chooser, 4242, NONCE);
     let error = supervisor.session_next().expect_err("live refusal");
     assert_eq!(error.0, "a child is still running");
     assert_eq!(
-        supervisor.plan.as_ref().expect("the plan is kept").nonce,
+        supervisor
+            .session
+            .plan
+            .as_ref()
+            .expect("the plan is kept")
+            .nonce,
         nonce
     );
     drop(supervisor);
@@ -614,7 +625,11 @@ fn session_next_supersedes_an_outstanding_plan_with_a_fresh_nonce() {
     let second = supervisor.session_next().expect("superseding session next");
     let second_nonce = second["sessionNonce"].as_str().expect("nonce").to_string();
     assert_ne!(first_nonce, second_nonce);
-    let plan = supervisor.plan.as_ref().expect("the replacement plan");
+    let plan = supervisor
+        .session
+        .plan
+        .as_ref()
+        .expect("the replacement plan");
     assert_eq!(plan.nonce, second_nonce);
     assert_ne!(plan.nonce, first_nonce);
     drop(supervisor);
@@ -628,8 +643,8 @@ fn session_next_failure_before_issue_drops_the_plan_and_uses_the_fixed_refusal()
     seed_admin(&mut supervisor);
     let id = supervisor.ctx.derived.profiles[0].id.clone();
     let _ = plan_route(&mut supervisor, Route::Chooser);
-    assert!(supervisor.plan.is_some());
-    supervisor.next_route = None;
+    assert!(supervisor.session.plan.is_some());
+    supervisor.session.next_route = None;
     supervisor
         .write_state("running", Some(&id), None, Some(NONCE))
         .expect("persist the running state");
@@ -639,7 +654,7 @@ fn session_next_failure_before_issue_drops_the_plan_and_uses_the_fixed_refusal()
         .session_next()
         .expect_err("decide_initial failure");
     assert_eq!(error.0, "the session plan is unavailable");
-    assert!(supervisor.plan.is_none());
+    assert!(supervisor.session.plan.is_none());
     drop(supervisor);
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -650,19 +665,19 @@ fn session_next_failure_stores_no_plan_and_drops_the_old_one() {
     let (mut supervisor, root) = temp_supervisor("next-failure");
     seed_admin(&mut supervisor);
     let _ = plan_route(&mut supervisor, Route::Chooser);
-    assert!(supervisor.plan.is_some());
-    supervisor.next_route = Some(Route::Profile(
+    assert!(supervisor.session.plan.is_some());
+    supervisor.session.next_route = Some(Route::Profile(
         "ddd44444-4444-4444-8444-444444444444".to_string(),
     ));
     let error = supervisor.session_next().expect_err("unknown profile");
     assert_eq!(error.0, "the session plan is unavailable");
-    assert!(supervisor.plan.is_none());
-    assert!(supervisor.next_route.is_none());
+    assert!(supervisor.session.plan.is_none());
+    assert!(supervisor.session.next_route.is_none());
     let recovered = supervisor
         .session_next()
         .expect("falls back to the recovery table");
     assert!(recovered["route"].is_object());
-    assert!(supervisor.plan.is_some());
+    assert!(supervisor.session.plan.is_some());
     drop(supervisor);
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -673,12 +688,12 @@ fn disconnect_drops_the_plan_and_keeps_deferred_cleanup() {
     let (mut supervisor, root) = temp_supervisor("next-disconnect");
     seed_admin(&mut supervisor);
     let _ = plan_route(&mut supervisor, Route::Chooser);
-    assert!(supervisor.plan.is_some());
+    assert!(supervisor.session.plan.is_some());
     let deferred = std::path::PathBuf::from("/tmp/deferred-proof");
-    supervisor.deferred_cleanup.push(deferred.clone());
+    supervisor.cleanup.deferred.push(deferred.clone());
     runner::RunnerHost::runner_disconnected(&mut supervisor);
-    assert!(supervisor.plan.is_none());
-    assert_eq!(supervisor.deferred_cleanup, vec![deferred]);
+    assert!(supervisor.session.plan.is_none());
+    assert_eq!(supervisor.cleanup.deferred, vec![deferred]);
     drop(supervisor);
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -688,29 +703,29 @@ fn disconnect_drops_the_plan_and_keeps_deferred_cleanup() {
 fn deferred_cleanup_stays_empty_on_every_session_next_path() {
     let (mut supervisor, root) = temp_supervisor("next-queue-pin");
     seed_admin(&mut supervisor);
-    assert!(supervisor.deferred_cleanup.is_empty());
+    assert!(supervisor.cleanup.deferred.is_empty());
     let _ = plan_route(&mut supervisor, Route::Chooser);
-    assert!(supervisor.deferred_cleanup.is_empty());
+    assert!(supervisor.cleanup.deferred.is_empty());
     let _ = supervisor.session_next().expect("supersede");
-    assert!(supervisor.deferred_cleanup.is_empty());
-    supervisor.live = live_authority_for(&Route::Chooser, 4242, NONCE);
+    assert!(supervisor.cleanup.deferred.is_empty());
+    supervisor.session.live = live_authority_for(&Route::Chooser, 4242, NONCE);
     let _ = supervisor.session_next().expect_err("live refusal");
-    assert!(supervisor.deferred_cleanup.is_empty());
-    supervisor.live = rpc::LiveAuthority::default();
+    assert!(supervisor.cleanup.deferred.is_empty());
+    supervisor.session.live = rpc::LiveAuthority::default();
     set_marker(&root);
     let marked = supervisor.session_next().expect("marker");
-    assert!(supervisor.deferred_cleanup.is_empty());
+    assert!(supervisor.cleanup.deferred.is_empty());
     assert_eq!(marked["cleanupPaths"], runner_cleanup_paths(&supervisor));
     clear_marker(&root);
-    supervisor.next_route = Some(Route::Profile(
+    supervisor.session.next_route = Some(Route::Profile(
         "ddd44444-4444-4444-8444-444444444444".to_string(),
     ));
     let _ = supervisor.session_next().expect_err("plan failure");
-    assert!(supervisor.deferred_cleanup.is_empty());
+    assert!(supervisor.cleanup.deferred.is_empty());
     let _ = plan_route(&mut supervisor, Route::Chooser);
     runner::RunnerHost::runner_disconnected(&mut supervisor);
-    assert!(supervisor.deferred_cleanup.is_empty());
-    assert!(supervisor.plan.is_none());
+    assert!(supervisor.cleanup.deferred.is_empty());
+    assert!(supervisor.session.plan.is_none());
     drop(supervisor);
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -722,7 +737,7 @@ fn session_next_does_not_touch_the_profiles_root() {
     assert_ne!(sys::geteuid(), 0, "this test must not run as root");
     let (mut supervisor, root) = temp_supervisor("next-no-touch");
     seed_admin(&mut supervisor);
-    supervisor.next_route = Some(Route::Chooser);
+    supervisor.session.next_route = Some(Route::Chooser);
     let roots = [
         supervisor.ctx.derived.profiles_root.clone(),
         supervisor.ctx.derived.runtime_root.join("guest"),
@@ -768,7 +783,7 @@ fn session_child_exited_requires_the_live_pid_and_revokes_authority() {
             .0,
         "the runner exit report is invalid"
     );
-    assert!(supervisor.live.pid.is_some());
+    assert!(supervisor.session.live.pid.is_some());
     let value = supervisor
         .session_child_exited(exit_report(4242, 0, None, true, false))
         .expect("exited");
@@ -776,9 +791,9 @@ fn session_child_exited_requires_the_live_pid_and_revokes_authority() {
     assert_eq!(value["exitCode"], 0);
     assert!(value["route"].is_null());
     assert_eq!(value["phase"], "stopped");
-    assert_eq!(supervisor.live, rpc::LiveAuthority::default());
-    assert!(supervisor.plan.is_none());
-    assert!(supervisor.ready_nonce.is_none());
+    assert_eq!(supervisor.session.live, rpc::LiveAuthority::default());
+    assert!(supervisor.session.plan.is_none());
+    assert!(supervisor.session.ready_nonce.is_none());
     let error = supervisor
         .session_child_exited(exit_report(4242, 0, None, true, false))
         .expect_err("second exit");
@@ -819,13 +834,13 @@ fn session_child_exited_applies_the_legacy_transition_table() {
     assert_eq!(early["quit"], false);
     assert_eq!(early["route"], serde_json::json!({"kind": "chooser"}));
     assert_eq!(early["backoffSeconds"], 0.0);
-    assert_eq!(supervisor.startup_attempt, 0);
+    assert_eq!(supervisor.session.startup_attempt, 0);
     assert!(supervisor
         .ctx
         .session_root
         .join(layout::NOTICE_FILE)
         .exists());
-    assert_eq!(supervisor.next_route, Some(Route::Chooser));
+    assert_eq!(supervisor.session.next_route, Some(Route::Chooser));
 
     live_child(&mut supervisor, Route::Chooser, 5003, false);
     let started = std::time::Instant::now();
@@ -835,14 +850,14 @@ fn session_child_exited_applies_the_legacy_transition_table() {
     assert!(started.elapsed() < std::time::Duration::from_secs(1));
     assert_eq!(first["route"], serde_json::json!({"kind": "chooser"}));
     assert_eq!(first["backoffSeconds"], supervisor.opts.backoff[0]);
-    assert_eq!(supervisor.startup_attempt, 1);
+    assert_eq!(supervisor.session.startup_attempt, 1);
 
     live_child(&mut supervisor, Route::Chooser, 5013, false);
     let second = supervisor
         .session_child_exited(exit_report(5013, 1, None, true, false))
         .expect("second chooser failure");
     assert_eq!(second["backoffSeconds"], supervisor.opts.backoff[1]);
-    assert_eq!(supervisor.startup_attempt, 2);
+    assert_eq!(supervisor.session.startup_attempt, 2);
 
     live_child(&mut supervisor, Route::Chooser, 5004, true);
     let chooser = supervisor
@@ -887,7 +902,7 @@ fn session_child_exited_applies_the_legacy_transition_table() {
     assert_eq!(accepted["route"], serde_json::json!({"kind": "chooser"}));
     assert_eq!(accepted["phase"], "chooser");
     assert_eq!(accepted["quit"], false);
-    assert_eq!(supervisor.next_route, Some(Route::Chooser));
+    assert_eq!(supervisor.session.next_route, Some(Route::Chooser));
 
     let nonce = live_child(&mut supervisor, profile.clone(), 5008, true);
     let request = switch_request(&nonce, &id, "chooser", "d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1");
@@ -996,7 +1011,7 @@ fn session_child_started_after_a_switch_keeps_the_switching_phase() {
         exited["route"],
         route_json(&Route::Profile(user.id.clone()))
     );
-    assert!(supervisor.pending_switch);
+    assert!(supervisor.session.pending_switch);
     let next = supervisor.session_next().expect("next");
     let next_nonce = next["sessionNonce"].as_str().expect("nonce").to_string();
     start_child(&mut supervisor, 5102, &next_nonce, &user.id, SESSION_CGROUP).expect("started");
@@ -1004,7 +1019,7 @@ fn session_child_started_after_a_switch_keeps_the_switching_phase() {
         .expect("state")
         .expect("persisted state");
     assert_eq!(state.phase, "switching");
-    assert!(!supervisor.pending_switch);
+    assert!(!supervisor.session.pending_switch);
     supervisor
         .session_child_ready(5102, &next_nonce)
         .expect("ready");
@@ -1042,11 +1057,11 @@ fn runner_loss_after_a_started_switch_plan_recovers_the_last_profile() {
         ))
         .expect("switch to the second user");
     assert_eq!(exited["phase"], "switching");
-    assert!(supervisor.pending_switch);
+    assert!(supervisor.session.pending_switch);
     let next = supervisor.session_next().expect("next");
     let next_nonce = next["sessionNonce"].as_str().expect("nonce").to_string();
     start_child(&mut supervisor, 5102, &next_nonce, &user.id, SESSION_CGROUP).expect("started");
-    assert!(supervisor.next_route.is_none());
+    assert!(supervisor.session.next_route.is_none());
     runner::RunnerHost::runner_disconnected(&mut supervisor);
     let state = protocol::read_state(&supervisor.ctx.session_root)
         .expect("read state")
@@ -1081,13 +1096,13 @@ fn disconnect_before_child_started_keeps_the_queued_route_until_started() {
     let first = supervisor.session_next().expect("first plan");
     assert_eq!(first["route"], route_json(&route));
     runner::RunnerHost::runner_disconnected(&mut supervisor);
-    assert_eq!(supervisor.next_route.as_ref(), Some(&route));
+    assert_eq!(supervisor.session.next_route.as_ref(), Some(&route));
     let second = supervisor.session_next().expect("kept queued route");
     assert_eq!(second["route"], route_json(&route));
-    assert_eq!(supervisor.next_route.as_ref(), Some(&route));
+    assert_eq!(supervisor.session.next_route.as_ref(), Some(&route));
     let nonce = second["sessionNonce"].as_str().expect("nonce").to_string();
     start_child(&mut supervisor, 5101, &nonce, &id, SESSION_CGROUP).expect("started");
-    assert!(supervisor.next_route.is_none());
+    assert!(supervisor.session.next_route.is_none());
     drop(supervisor);
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -1134,7 +1149,7 @@ fn session_child_exited_delete_user_delivers_the_persisted_profile_cleanup() {
     );
     assert_eq!(exited["cleanupRequired"], serde_json::json!(true));
     assert!(tree.exists());
-    assert!(supervisor.deferred_cleanup.is_empty());
+    assert!(supervisor.cleanup.deferred.is_empty());
     let device = crate::device::Device::open(&supervisor.ctx.derived.device_db_path())
         .expect("reopen device");
     assert_eq!(
@@ -1144,7 +1159,7 @@ fn session_child_exited_delete_user_delivers_the_persisted_profile_cleanup() {
     );
     drop(device);
     supervisor.session_cleanup_done().expect("cleanup done");
-    assert!(supervisor.deferred_cleanup.is_empty());
+    assert!(supervisor.cleanup.deferred.is_empty());
     assert!(tree.exists());
     let device = crate::device::Device::open(&supervisor.ctx.derived.device_db_path())
         .expect("reopen device");
@@ -1165,11 +1180,12 @@ fn deferred_factory_cleanup_queues_runner_paths_and_keeps_the_marker() {
     std::fs::create_dir_all(&leftover).expect("leftover");
     set_marker(&root);
     supervisor
-        .apply_action_cleanup(std::slice::from_ref(&leftover))
+        .cleanup
+        .queue(std::slice::from_ref(&leftover))
         .expect("deferred cleanup");
-    assert_eq!(supervisor.deferred_cleanup, vec![leftover.clone()]);
+    assert_eq!(supervisor.cleanup.deferred, vec![leftover.clone()]);
     assert!(leftover.exists());
-    assert!(supervisor.pending_wipe_set().expect("marker"));
+    assert!(CleanupDelivery::pending_wipe_set(&supervisor.ctx.derived).expect("marker"));
     let next = supervisor.session_next().expect("next under the marker");
     assert!(next["route"].is_null());
     assert!(next["sessionNonce"].is_null());
@@ -1182,8 +1198,8 @@ fn deferred_factory_cleanup_queues_runner_paths_and_keeps_the_marker() {
         .collect();
     assert!(listed.contains(&leftover.to_string_lossy().to_string()));
     supervisor.session_cleanup_done().expect("cleanup done");
-    assert!(!supervisor.pending_wipe_set().expect("marker"));
-    assert!(supervisor.deferred_cleanup.is_empty());
+    assert!(!CleanupDelivery::pending_wipe_set(&supervisor.ctx.derived).expect("marker"));
+    assert!(supervisor.cleanup.deferred.is_empty());
     assert!(leftover.exists());
     drop(supervisor);
     let _ = std::fs::remove_dir_all(&root);
@@ -1198,12 +1214,12 @@ fn session_cleanup_done_clears_the_marker_only_after_it_was_delivered() {
     supervisor
         .session_cleanup_done()
         .expect("nothing delivered");
-    assert!(supervisor.pending_wipe_set().expect("marker"));
+    assert!(CleanupDelivery::pending_wipe_set(&supervisor.ctx.derived).expect("marker"));
     supervisor.session_next().expect("delivers the cleanup");
     supervisor.session_cleanup_done().expect("delivered");
-    assert!(!supervisor.pending_wipe_set().expect("marker"));
+    assert!(!CleanupDelivery::pending_wipe_set(&supervisor.ctx.derived).expect("marker"));
     supervisor.session_cleanup_done().expect("idempotent");
-    assert!(!supervisor.pending_wipe_set().expect("marker"));
+    assert!(!CleanupDelivery::pending_wipe_set(&supervisor.ctx.derived).expect("marker"));
     drop(supervisor);
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -1215,12 +1231,12 @@ fn session_cleanup_done_keeps_paths_queued_after_the_last_reply() {
     seed_admin(&mut supervisor);
     let delivered = std::path::PathBuf::from("/tmp/np-delivered");
     let late = std::path::PathBuf::from("/tmp/np-late");
-    supervisor.deferred_cleanup.push(delivered.clone());
+    supervisor.cleanup.deferred.push(delivered.clone());
     let reply = plan_route(&mut supervisor, Route::Chooser);
     assert_eq!(reply["cleanupPaths"], serde_json::json!([delivered]));
-    supervisor.deferred_cleanup.push(late.clone());
+    supervisor.cleanup.deferred.push(late.clone());
     supervisor.session_cleanup_done().expect("cleanup done");
-    assert_eq!(supervisor.deferred_cleanup, vec![late]);
+    assert_eq!(supervisor.cleanup.deferred, vec![late]);
     drop(supervisor);
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -1303,11 +1319,11 @@ fn interrupted_empty_cleanup_clears_the_marker_on_ack_and_reaches_onboarding_aft
     assert!(next["route"].is_null());
     assert_eq!(next["cleanupPaths"], serde_json::json!([]));
     assert_eq!(next["cleanupRequired"], serde_json::json!(true));
-    assert!(supervisor.pending_wipe_set().expect("marker"));
+    assert!(CleanupDelivery::pending_wipe_set(&supervisor.ctx.derived).expect("marker"));
     drop(supervisor);
 
     let mut reopened = supervisor_at(&root, "clrempty");
-    assert!(reopened.pending_wipe_set().expect("marker survived"));
+    assert!(CleanupDelivery::pending_wipe_set(&reopened.ctx.derived).expect("marker survived"));
     let again = reopened.session_next().expect("still requires cleanup");
     assert!(again["route"].is_null());
     assert_eq!(again["cleanupPaths"], serde_json::json!([]));
@@ -1316,7 +1332,7 @@ fn interrupted_empty_cleanup_clears_the_marker_on_ack_and_reaches_onboarding_aft
         reopened.session_cleanup_done().expect("ack clears"),
         serde_json::json!({"cleared": true})
     );
-    assert!(!reopened.pending_wipe_set().expect("marker cleared"));
+    assert!(!CleanupDelivery::pending_wipe_set(&reopened.ctx.derived).expect("marker cleared"));
     assert_eq!(
         reopened
             .session_cleanup_done()
@@ -1350,13 +1366,16 @@ fn failed_runner_cleanup_enumeration_keeps_the_marker_and_records_no_delivery() 
         "unexpected enumeration refusal: {}",
         error.0
     );
-    assert!(supervisor.delivered.is_none(), "no delivery was recorded");
-    assert!(supervisor.pending_wipe_set().expect("marker preserved"));
+    assert!(
+        supervisor.cleanup.delivered.is_none(),
+        "no delivery was recorded"
+    );
+    assert!(CleanupDelivery::pending_wipe_set(&supervisor.ctx.derived).expect("marker preserved"));
     assert_eq!(
         supervisor.session_cleanup_done().expect("nothing to ack"),
         serde_json::json!({"cleared": true})
     );
-    assert!(supervisor.pending_wipe_set().expect("marker still set"));
+    assert!(CleanupDelivery::pending_wipe_set(&supervisor.ctx.derived).expect("marker still set"));
 
     let _ = std::fs::remove_file(&profiles);
     std::fs::create_dir_all(&profiles).expect("restore profiles root");
@@ -1364,7 +1383,7 @@ fn failed_runner_cleanup_enumeration_keeps_the_marker_and_records_no_delivery() 
     assert_eq!(retry["cleanupPaths"], serde_json::json!([]));
     assert_eq!(retry["cleanupRequired"], serde_json::json!(true));
     supervisor.session_cleanup_done().expect("ack clears");
-    assert!(!supervisor.pending_wipe_set().expect("marker cleared"));
+    assert!(!CleanupDelivery::pending_wipe_set(&supervisor.ctx.derived).expect("marker cleared"));
     drop(supervisor);
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -1398,9 +1417,9 @@ fn partial_cleanup_after_restart_lists_only_the_remaining_paths() {
         second["cleanupPaths"],
         serde_json::json!([keep.to_string_lossy()])
     );
-    assert!(reopened.pending_wipe_set().expect("marker still set"));
+    assert!(CleanupDelivery::pending_wipe_set(&reopened.ctx.derived).expect("marker still set"));
     reopened.session_cleanup_done().expect("ack clears");
-    assert!(!reopened.pending_wipe_set().expect("marker cleared"));
+    assert!(!CleanupDelivery::pending_wipe_set(&reopened.ctx.derived).expect("marker cleared"));
     drop(reopened);
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -1410,16 +1429,16 @@ fn partial_cleanup_after_restart_lists_only_the_remaining_paths() {
 fn child_exit_under_the_marker_requires_cleanup_even_with_empty_roots() {
     let (mut supervisor, root) = temp_supervisor_with("clrexit", true);
     set_marker(&root);
-    supervisor.live = live_authority_for(&Route::Chooser, 5151, NONCE);
-    supervisor.ready_nonce = Some(NONCE.to_string());
+    supervisor.session.live = live_authority_for(&Route::Chooser, 5151, NONCE);
+    supervisor.session.ready_nonce = Some(NONCE.to_string());
     let exited = supervisor
         .session_child_exited(exit_report(5151, 0, None, true, false))
         .expect("child exit");
     assert_eq!(exited["cleanupPaths"], serde_json::json!([]));
     assert_eq!(exited["cleanupRequired"], serde_json::json!(true));
-    assert!(supervisor.pending_wipe_set().expect("marker still set"));
+    assert!(CleanupDelivery::pending_wipe_set(&supervisor.ctx.derived).expect("marker still set"));
     supervisor.session_cleanup_done().expect("ack clears");
-    assert!(!supervisor.pending_wipe_set().expect("marker cleared"));
+    assert!(!CleanupDelivery::pending_wipe_set(&supervisor.ctx.derived).expect("marker cleared"));
     assert_eq!(
         supervisor
             .session_cleanup_done()
@@ -1503,7 +1522,7 @@ fn persisted_profile_cleanup_is_redelivered_after_restart_until_acknowledged() {
 
     let mut reopened = supervisor_at(&root, "cleanup-persist");
     assert_eq!(pending_ids(&reopened), ids);
-    reopened.next_route = Some(Route::Chooser);
+    reopened.session.next_route = Some(Route::Chooser);
     let second = reopened.session_next().expect("redelivery");
     assert_eq!(second["cleanupRequired"], serde_json::json!(true));
     assert_eq!(
@@ -1524,7 +1543,7 @@ fn persisted_profile_cleanup_is_redelivered_after_restart_until_acknowledged() {
         serde_json::json!({"cleared": true})
     );
     assert!(pending_ids(&reopened).is_empty());
-    reopened.next_route = Some(Route::Chooser);
+    reopened.session.next_route = Some(Route::Chooser);
     let next = reopened.session_next().expect("next plan");
     assert_eq!(next["cleanupPaths"], serde_json::json!([]));
     assert_eq!(next["cleanupRequired"], serde_json::json!(false));
@@ -1689,7 +1708,7 @@ fn factory_reset_with_pending_profile_cleanups_wipes_through_the_marker() {
     supervisor
         .session_cleanup_done()
         .expect("acknowledge factory cleanup");
-    assert!(!supervisor.pending_wipe_set().expect("marker"));
+    assert!(!CleanupDelivery::pending_wipe_set(&supervisor.ctx.derived).expect("marker"));
     let onboarding = supervisor.session_next().expect("onboarding");
     assert_eq!(
         onboarding["route"],
@@ -1708,37 +1727,37 @@ fn session_turnover_clears_session_replay_ids_but_keeps_last_request_id() {
     let nonce_a = first["sessionNonce"].as_str().expect("nonce").to_string();
     let rpc_id = "11111111111111111111111111111111";
     assert_eq!(
-        supervisor.request_history.accept(&nonce_a, rpc_id),
+        supervisor.replay.as_rpc_mut().accept(&nonce_a, rpc_id),
         crate::rpc::RequestReplay::Fresh
     );
     assert_eq!(
-        supervisor.request_history.check(&nonce_a, rpc_id),
+        supervisor.replay.as_rpc().check(&nonce_a, rpc_id),
         crate::rpc::RequestReplay::Duplicate
     );
     let durable = "22222222222222222222222222222222";
-    supervisor.request_history.mark_last_request_id(durable);
+    supervisor.replay.as_rpc_mut().mark_last_request_id(durable);
     runner::RunnerHost::runner_disconnected(&mut supervisor);
     assert_eq!(
-        supervisor.request_history.check(&nonce_a, rpc_id),
+        supervisor.replay.as_rpc().check(&nonce_a, rpc_id),
         crate::rpc::RequestReplay::Fresh
     );
     assert_eq!(
-        supervisor.request_history.check(&nonce_a, durable),
+        supervisor.replay.as_rpc().check(&nonce_a, durable),
         crate::rpc::RequestReplay::Duplicate
     );
     let second = plan_route(&mut supervisor, Route::Chooser);
     let nonce_b = second["sessionNonce"].as_str().expect("nonce").to_string();
     assert_ne!(nonce_a, nonce_b);
     assert_eq!(
-        supervisor.request_history.accept(&nonce_b, rpc_id),
+        supervisor.replay.as_rpc_mut().accept(&nonce_b, rpc_id),
         crate::rpc::RequestReplay::Fresh
     );
     assert_eq!(
-        supervisor.request_history.accept(&nonce_b, durable),
+        supervisor.replay.as_rpc_mut().accept(&nonce_b, durable),
         crate::rpc::RequestReplay::Duplicate
     );
     assert_eq!(
-        supervisor.request_history.check(&nonce_a, rpc_id),
+        supervisor.replay.as_rpc().check(&nonce_a, rpc_id),
         crate::rpc::RequestReplay::Fresh
     );
     drop(supervisor);
@@ -1763,15 +1782,15 @@ fn startup_loads_durable_last_request_id_into_replay_history() {
     .expect("write durable state");
     drop(supervisor);
     let mut reopened = supervisor_at(&root, "replay-startup");
-    assert_eq!(reopened.request_history.last_request_id(), Some(durable));
+    assert_eq!(reopened.replay.last_request_id(), Some(durable));
     assert_eq!(
-        reopened.request_history.check("any-nonce", durable),
+        reopened.replay.as_rpc().check("any-nonce", durable),
         crate::rpc::RequestReplay::Duplicate
     );
     let next = plan_route(&mut reopened, Route::Chooser);
     let nonce = next["sessionNonce"].as_str().expect("nonce");
     assert_eq!(
-        reopened.request_history.accept(nonce, durable),
+        reopened.replay.as_rpc_mut().accept(nonce, durable),
         crate::rpc::RequestReplay::Duplicate
     );
     drop(reopened);
@@ -1808,7 +1827,7 @@ fn accepted_switch_keeps_durable_last_request_id_rejected_after_restart() {
     drop(supervisor);
 
     let mut reopened = supervisor_at(&root, "replay-switch-restart");
-    assert_eq!(reopened.request_history.last_request_id(), Some(request_id));
+    assert_eq!(reopened.replay.last_request_id(), Some(request_id));
     let target_nonce = live_child(&mut reopened, Route::Profile(user_id.clone()), 5402, true);
     let replay = switch_request(&target_nonce, &user_id, &admin, request_id);
     let refused = reopened

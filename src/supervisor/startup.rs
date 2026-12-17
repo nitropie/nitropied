@@ -129,20 +129,13 @@ impl Supervisor {
             lock,
             boot_id: String::new(),
             last,
-            request_history: rpc::RequestHistory::new(),
+            replay: super::replay::ReplayHistory::new(),
             pending_signal: None,
             wake_r: -1,
             wake_w: -1,
-            startup_attempt: 0,
             cgroup_fallback_logged: false,
-            pending_switch: false,
-            plan: None,
-            next_route: None,
-            deferred_cleanup: Vec::new(),
-            delivered: None,
-            backstop: None,
-            ready_nonce: None,
-            live: rpc::LiveAuthority::default(),
+            session: super::lifecycle::SessionLifecycle::new(),
+            cleanup: super::cleanup::CleanupDelivery::new(),
             trust,
             rpc: None,
             session_runner: None,
@@ -168,7 +161,7 @@ impl Supervisor {
         }
         let state = protocol::read_state(&supervisor.ctx.session_root)?;
         supervisor
-            .request_history
+            .replay
             .adopt_last_request_id(state.as_ref().and_then(|s| s.last_request_id.clone()));
         // Any notice present at startup belongs to a previous run and must not
         // be shown to a child again. Recovery notices are written later.

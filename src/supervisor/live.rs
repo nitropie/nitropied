@@ -502,15 +502,6 @@ pub(super) fn live_authority_for(route: &Route, pid: i32, nonce: &str) -> rpc::L
 }
 
 impl Supervisor {
-    pub(super) fn apply_action_cleanup(&mut self, cleanup: &[PathBuf]) -> Result<(), Refusal> {
-        for path in cleanup {
-            if !self.deferred_cleanup.contains(path) {
-                self.deferred_cleanup.push(path.clone());
-            }
-        }
-        Ok(())
-    }
-
     /// Drives the socket listener and every pending connection inside the same
     /// poll iteration that watches the child. A fatal infrastructure error is
     /// returned after the reply has been written, so the daemon can exit 78.
@@ -520,7 +511,7 @@ impl Supervisor {
         slots: &rpc::Slots,
     ) -> Option<Refusal> {
         let mut server = self.rpc.take()?;
-        let live = self.live.clone();
+        let live = self.session.live.clone();
         let mut fatal: Option<Refusal> = None;
         {
             let mut handler = |cred: &rpc::PeerCred, request: &rpc::RpcRequest| match self
@@ -619,7 +610,7 @@ impl Supervisor {
             request,
             &self.trust,
             live,
-            &mut self.request_history,
+            self.replay.as_rpc_mut(),
             &context,
         )? {
             rpc::Dispatched::Reply { response, refresh } => {
@@ -655,7 +646,7 @@ impl Supervisor {
                         "rebuild": outcome.rebuild,
                     }),
                 );
-                self.apply_action_cleanup(&outcome.cleanup)?;
+                self.cleanup.queue(&outcome.cleanup)?;
                 // The child keeps running: rebuild the derived view in place
                 // instead of routing a restart.
                 self.sync_view()?;

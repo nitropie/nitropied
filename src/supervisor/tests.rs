@@ -1,4 +1,6 @@
 #[cfg(target_os = "linux")]
+use super::lifecycle::IssuedPlan;
+#[cfg(target_os = "linux")]
 use super::options::empty_options;
 use super::*;
 use crate::protocol::SessionState;
@@ -222,7 +224,7 @@ pub(super) fn temp_supervisor_with(
 
 #[cfg(target_os = "linux")]
 pub(super) fn plan_route(supervisor: &mut Supervisor, route: Route) -> serde_json::Value {
-    supervisor.next_route = Some(route);
+    supervisor.session.next_route = Some(route);
     supervisor.session_next().expect("session next")
 }
 
@@ -247,7 +249,7 @@ pub(super) fn start_child(
 pub(crate) fn seed_profile_route(supervisor: &mut Supervisor) -> String {
     seed_admin(supervisor);
     let id = supervisor.ctx.derived.profiles[0].id.clone();
-    supervisor.next_route = Some(Route::Profile(id.clone()));
+    supervisor.session.next_route = Some(Route::Profile(id.clone()));
     id
 }
 
@@ -258,7 +260,7 @@ pub(crate) fn seed_plan(supervisor: &mut Supervisor) {
 
 #[cfg(target_os = "linux")]
 pub(crate) fn plan_is_none(supervisor: &Supervisor) -> bool {
-    supervisor.plan.is_none()
+    supervisor.session.plan.is_none()
 }
 
 #[cfg(target_os = "linux")]
@@ -543,7 +545,7 @@ fn daemon_step_serves_a_registered_runner_end_to_end() {
     let started = receive_frame(fd);
     assert_eq!(started["status"], "ok");
     assert_eq!(started["result"]["live"], true);
-    assert!(supervisor.backstop.is_some());
+    assert!(supervisor.session.backstop.is_some());
     send_frame(
         fd,
         &runner_frame(
@@ -556,7 +558,7 @@ fn daemon_step_serves_a_registered_runner_end_to_end() {
     let refused = receive_frame(fd);
     assert_eq!(refused["status"], "refused");
     assert_eq!(refused["error"], "a child is still running");
-    assert!(supervisor.live.pid.is_some());
+    assert!(supervisor.session.live.pid.is_some());
     sys::close(fd);
     supervisor.shutdown_daemon().expect("shutdown");
     drop(supervisor);
@@ -576,7 +578,7 @@ fn daemon_step_serves_the_client_socket_with_no_child() {
     pump_daemon(&mut supervisor, 5);
     let reply = receive_frame(fd);
     assert_eq!(reply["status"], "refused");
-    assert!(supervisor.live.pid.is_none());
+    assert!(supervisor.session.live.pid.is_none());
     sys::close(fd);
     supervisor.shutdown_daemon().expect("shutdown");
     drop(supervisor);
@@ -593,8 +595,8 @@ fn daemon_step_expires_the_backstop_and_bounds_the_poll_timeout() {
         fake_runner_facts(5151, "/test.scope"),
     );
     let now = Instant::now();
-    supervisor.live = live_authority_for(&Route::Chooser, 5151, NONCE);
-    supervisor.backstop = Some(now + Duration::from_secs(5));
+    supervisor.session.live = live_authority_for(&Route::Chooser, 5151, NONCE);
+    supervisor.session.backstop = Some(now + Duration::from_secs(5));
     assert!(supervisor.daemon_timeout(now) <= Duration::from_secs(5));
     assert_eq!(
         supervisor
@@ -602,17 +604,17 @@ fn daemon_step_expires_the_backstop_and_bounds_the_poll_timeout() {
             .expect("early step"),
         DaemonStep::Continue
     );
-    assert!(supervisor.live.pid.is_some());
-    assert!(supervisor.backstop.is_some());
+    assert!(supervisor.session.live.pid.is_some());
+    assert!(supervisor.session.backstop.is_some());
     assert_eq!(
         supervisor
             .daemon_step(now + Duration::from_secs(6))
             .expect("late step"),
         DaemonStep::Continue
     );
-    assert!(supervisor.live.pid.is_none());
-    assert!(supervisor.backstop.is_none());
-    assert!(supervisor.next_route.is_some());
+    assert!(supervisor.session.live.pid.is_none());
+    assert!(supervisor.session.backstop.is_none());
+    assert!(supervisor.session.next_route.is_some());
     supervisor.shutdown_daemon().expect("shutdown");
     drop(supervisor);
     let _ = std::fs::remove_dir_all(&root);
@@ -775,20 +777,20 @@ fn daemon_shutdown_clears_authority_plan_and_ready_and_removes_sockets() {
         .expect("runner")
         .path()
         .to_path_buf();
-    supervisor.live = live_authority_for(&Route::Chooser, 5151, NONCE);
-    supervisor.plan = Some(IssuedPlan {
+    supervisor.session.live = live_authority_for(&Route::Chooser, 5151, NONCE);
+    supervisor.session.plan = Some(IssuedPlan {
         route: Route::Chooser,
         nonce: NONCE.to_string(),
         source: protocol::CHOOSER_SOURCE.to_string(),
         issued_at: "2026-12-01T00:00:00Z".to_string(),
     });
-    supervisor.ready_nonce = Some(NONCE.to_string());
+    supervisor.session.ready_nonce = Some(NONCE.to_string());
     supervisor.shutdown_daemon().expect("shutdown");
-    assert!(supervisor.live.pid.is_none());
-    assert!(supervisor.live.source.is_none());
-    assert!(supervisor.live.nonce.is_none());
-    assert!(supervisor.plan.is_none());
-    assert!(supervisor.ready_nonce.is_none());
+    assert!(supervisor.session.live.pid.is_none());
+    assert!(supervisor.session.live.source.is_none());
+    assert!(supervisor.session.live.nonce.is_none());
+    assert!(supervisor.session.plan.is_none());
+    assert!(supervisor.session.ready_nonce.is_none());
     assert!(!rpc_path.exists());
     assert!(!runner_path.exists());
     assert_eq!(
@@ -1115,7 +1117,7 @@ fn daemon_and_runner_recover_an_interrupted_factory_wipe_to_onboarding() {
     opts.session_cgroup = Some(TEST_SESSION_CGROUP.to_string());
     let mut supervisor = Supervisor::new(opts).expect("supervisor");
     install_wildcard_runner(&mut supervisor, vec![Ok(TEST_MAIN_PID); 32]);
-    assert!(supervisor.pending_wipe_set().expect("marker"));
+    assert!(CleanupDelivery::pending_wipe_set(&supervisor.ctx.derived).expect("marker"));
 
     let mut session_opts = SessionOptions::new(config_path.to_string_lossy().to_string());
     session_opts.ready_timeout = Duration::from_secs(5);

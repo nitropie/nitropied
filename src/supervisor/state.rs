@@ -54,7 +54,7 @@ impl Supervisor {
             active,
             target,
             nonce,
-            self.request_history.last_request_id(),
+            self.replay.last_request_id(),
             &self.boot_id,
         )
     }

@@ -1,19 +1,7 @@
 use super::child::{child_ready_event, SessionPlan};
+use super::cleanup::CleanupDelivery;
+use super::lifecycle::IssuedPlan;
 use super::*;
-
-#[derive(Clone)]
-pub(super) struct IssuedPlan {
-    pub(super) route: Route,
-    pub(super) nonce: String,
-    pub(super) source: String,
-    pub(super) issued_at: String,
-}
-
-pub(super) struct DeliveredCleanup {
-    queued: Vec<PathBuf>,
-    pending_ids: Vec<i64>,
-    marker: bool,
-}
 
 fn cleanup_runner_channel(
     live: &mut rpc::LiveAuthority,
@@ -28,68 +16,18 @@ fn cleanup_runner_channel(
 }
 
 impl Supervisor {
-    pub(super) fn deliver_cleanup(
-        &mut self,
-        marker: bool,
-    ) -> Result<(Vec<PathBuf>, bool), Refusal> {
-        let mut paths = if marker {
-            crate::wipe::runner_paths(
-                &self.ctx.derived.runtime_root,
-                &self.ctx.derived.profiles_root,
-                &self.ctx.derived.backup_root,
-            )?
-        } else {
-            Vec::new()
-        };
-        let device = crate::device::Device::open(&self.ctx.derived.device_db_path())?;
-        let pending = device.pending_profile_cleanups()?;
-        let pending_ids: Vec<i64> = pending.iter().map(|cleanup| cleanup.id).collect();
-        for cleanup in &pending {
-            if !crate::domain::is_uuid4(&cleanup.profile_id) {
-                continue;
-            }
-            let path = self.ctx.derived.profiles_root.join(&cleanup.profile_id);
-            if !paths.contains(&path) {
-                paths.push(path);
-            }
-        }
-        for path in &self.deferred_cleanup {
-            if !paths.contains(path) {
-                paths.push(path.clone());
-            }
-        }
-        let cleanup_required = marker || !pending_ids.is_empty() || !paths.is_empty();
-        self.delivered = if cleanup_required {
-            Some(DeliveredCleanup {
-                queued: self.deferred_cleanup.clone(),
-                pending_ids,
-                marker,
-            })
-        } else {
-            None
-        };
-        Ok((paths, cleanup_required))
-    }
-
-    pub(super) fn pending_wipe_set(&self) -> Result<bool, Refusal> {
-        let device = crate::device::Device::open(&self.ctx.derived.device_db_path())?;
-        Ok(device.pending_wipe()?.is_some())
-    }
-
     pub(super) fn cleanup_runner(&mut self) {
-        self.plan = None;
-        self.delivered = None;
-        self.backstop = None;
-        self.ready_nonce = None;
-        self.request_history.end_session();
+        self.session.clear_for_runner();
+        self.cleanup.clear_in_flight();
+        self.replay.end_session();
         let Supervisor {
-            live,
+            session,
             rpc,
             bluetooth,
             ..
         } = self;
         cleanup_runner_channel(
-            live,
+            &mut session.live,
             |pid| {
                 if let Some(server) = rpc.as_mut() {
                     server.close_subscribers_for_pid(pid);
@@ -111,16 +49,16 @@ impl Supervisor {
 
 impl runner::RunnerHost for Supervisor {
     fn session_next(&mut self) -> Result<serde_json::Value, Refusal> {
-        if self.live.pid.is_some() {
+        if self.session.has_live_child() {
             return Err(Refusal("a child is still running".to_string()));
         }
-        if self.pending_wipe_set()? {
-            self.plan = None;
-            let (cleanup, cleanup_required) = self.deliver_cleanup(true)?;
+        if CleanupDelivery::pending_wipe_set(&self.ctx.derived)? {
+            self.session.clear_plan();
+            let (cleanup, cleanup_required) = self.cleanup.deliver(&self.ctx.derived, true)?;
             return Ok(session_result_json(None, None, cleanup, cleanup_required));
         }
-        self.plan = None;
-        let route = match self.next_route.clone() {
+        self.session.clear_plan();
+        let route = match self.session.next_route.clone() {
             Some(route) => route,
             None => match self.decide_initial() {
                 Ok(route) => route,
@@ -134,8 +72,7 @@ impl runner::RunnerHost for Supervisor {
             Ok(plan) => plan,
             Err(err) => {
                 log_event("session-next-refused", json!({"reason": err.0}));
-                self.next_route = None;
-                self.pending_switch = false;
+                self.session.clear_issue_failure();
                 return Err(Refusal("the session plan is unavailable".to_string()));
             }
         };
@@ -160,10 +97,9 @@ impl runner::RunnerHost for Supervisor {
                 "issuedAt": &issued.issued_at,
             }),
         );
-        self.plan = Some(issued);
-        self.ready_nonce = None;
-        self.request_history.begin_session(&plan.nonce);
-        let (cleanup, cleanup_required) = self.deliver_cleanup(false)?;
+        self.session.begin_plan(issued);
+        self.replay.begin_session(&plan.nonce);
+        let (cleanup, cleanup_required) = self.cleanup.deliver(&self.ctx.derived, false)?;
         Ok(session_result_json(
             Some((&route, &plan)),
             notice,
@@ -179,7 +115,7 @@ impl runner::RunnerHost for Supervisor {
         source: &str,
         facts: &dyn ProcFacts,
     ) -> Result<serde_json::Value, Refusal> {
-        let Some(plan) = self.plan.clone() else {
+        let Some(plan) = self.session.plan.clone() else {
             return Err(Refusal("no session plan is outstanding".to_string()));
         };
         if pid <= 0 {
@@ -205,28 +141,28 @@ impl runner::RunnerHost for Supervisor {
             Route::Onboarding => "onboarding",
             Route::Profile(_) => "starting",
         };
-        self.live = live_authority_for(&plan.route, pid, nonce);
-        if self.pending_switch {
-            self.pending_switch = false;
+        self.session.live = live_authority_for(&plan.route, pid, nonce);
+        if self.session.pending_switch {
+            self.session.pending_switch = false;
         } else if let Err(err) = self.write_state(phase, profile_id.as_deref(), None, Some(nonce)) {
-            self.live = rpc::LiveAuthority::default();
+            self.session.live = rpc::LiveAuthority::default();
             log_event("session-child-started-refused", json!({"reason": err.0}));
             return Err(Refusal("the session child could not start".to_string()));
         }
-        self.plan = None;
-        self.ready_nonce = None;
-        self.next_route = None;
-        self.backstop = Some(Instant::now() + READY_BACKSTOP);
+        self.session.plan = None;
+        self.session.ready_nonce = None;
+        self.session.next_route = None;
+        self.session.backstop = Some(Instant::now() + READY_BACKSTOP);
         Ok(json!({"live": true, "pid": pid, "source": source, "nonce": nonce}))
     }
 
     fn session_child_ready(&mut self, pid: i32, nonce: &str) -> Result<serde_json::Value, Refusal> {
-        if self.live.pid != Some(pid) || self.live.nonce.as_deref() != Some(nonce) {
+        if self.session.live.pid != Some(pid) || self.session.live.nonce.as_deref() != Some(nonce) {
             return Err(Refusal(
                 "the runner child does not match the live session".to_string(),
             ));
         }
-        let source = self.live.source.clone().ok_or_else(|| {
+        let source = self.session.live.source.clone().ok_or_else(|| {
             Refusal("the runner child does not match the live session".to_string())
         })?;
         let profile = if source == protocol::CHOOSER_SOURCE || source == protocol::ONBOARDING_SOURCE
@@ -242,7 +178,7 @@ impl runner::RunnerHost for Supervisor {
         } else {
             "onboarding"
         };
-        if self.ready_nonce.as_deref() == Some(nonce) {
+        if self.session.ready_nonce.as_deref() == Some(nonce) {
             return Ok(json!({"phase": phase, "lastProfile": profile}));
         }
         let mode = if source == protocol::CHOOSER_SOURCE {
@@ -252,8 +188,8 @@ impl runner::RunnerHost for Supervisor {
         } else {
             "profile"
         };
-        self.backstop = None;
-        self.startup_attempt = 0;
+        self.session.backstop = None;
+        self.session.startup_attempt = 0;
         match std::fs::remove_file(self.ctx.session_root.join(layout::NOTICE_FILE)) {
             Ok(()) => log_event("notice-cleared", json!({"when": "ready"})),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
@@ -271,7 +207,7 @@ impl runner::RunnerHost for Supervisor {
             self.commit_last(id)?;
             self.write_state("running", Some(id), None, Some(nonce))?;
         }
-        self.ready_nonce = Some(nonce.to_string());
+        self.session.ready_nonce = Some(nonce.to_string());
         log_event(
             "child-ready",
             child_ready_event(mode, profile.as_deref(), pid),
@@ -283,7 +219,7 @@ impl runner::RunnerHost for Supervisor {
         &mut self,
         exit: runner::ChildExit,
     ) -> Result<serde_json::Value, Refusal> {
-        if exit.pid <= 0 || self.live.pid != Some(exit.pid) {
+        if exit.pid <= 0 || self.session.live.pid != Some(exit.pid) {
             return Err(Refusal(
                 "the runner child does not match the live session".to_string(),
             ));
@@ -303,37 +239,23 @@ impl runner::RunnerHost for Supervisor {
     }
 
     fn session_cleanup_done(&mut self) -> Result<serde_json::Value, Refusal> {
-        let Some(delivered) = self.delivered.take() else {
-            return Ok(json!({"cleared": true}));
-        };
-        if !delivered.pending_ids.is_empty() || delivered.marker {
-            let device = crate::device::Device::open(&self.ctx.derived.device_db_path())?;
-            if !delivered.pending_ids.is_empty() {
-                device.acknowledge_profile_cleanups(&delivered.pending_ids)?;
-            }
-            if delivered.marker && device.pending_wipe()?.is_some() {
-                device.clear_pending_wipe()?;
-                log_event("pending-wipe-cleared", json!({"when": "runner"}));
-            }
-        }
-        self.deferred_cleanup
-            .retain(|path| !delivered.queued.contains(path));
+        self.cleanup.acknowledge(&self.ctx.derived)?;
         Ok(json!({"cleared": true}))
     }
 
     fn next_deadline(&self) -> Option<Instant> {
-        self.backstop
+        self.session.backstop
     }
 
     fn deadline_expired(&mut self, _now: Instant) {
-        if self.backstop.is_none() {
+        if self.session.backstop.is_none() {
             return;
         }
-        let Some(pid) = self.live.pid else {
-            self.backstop = None;
+        let Some(pid) = self.session.live.pid else {
+            self.session.backstop = None;
             return;
         };
-        let source = self.live.source.clone().unwrap_or_default();
+        let source = self.session.live.source.clone().unwrap_or_default();
         let (mode, profile_id) = match source.as_str() {
             protocol::CHOOSER_SOURCE => (CHOOSER_ID, None),
             protocol::ONBOARDING_SOURCE => (ONBOARDING_MODE, None),
@@ -351,13 +273,13 @@ impl runner::RunnerHost for Supervisor {
         ) {
             Ok((route, attempt)) => {
                 if let Some(attempt) = attempt {
-                    self.startup_attempt = attempt + 1;
+                    self.session.startup_attempt = attempt + 1;
                 }
-                self.next_route = Some(route);
+                self.session.next_route = Some(route);
             }
             Err(err) => {
                 log_event("ready-backstop-refused", json!({"reason": err.0}));
-                self.next_route = None;
+                self.session.next_route = None;
             }
         }
     }

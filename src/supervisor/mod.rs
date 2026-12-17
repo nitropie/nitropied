@@ -4,9 +4,11 @@
 use crate::{cgroup, config, domain, layout, lock, paths, protocol, rpc, runner, sys, system_ops};
 
 use self::child::{decide_exit, ExitDecision};
+use self::cleanup::CleanupDelivery;
+use self::lifecycle::SessionLifecycle;
 use self::live::{live_authority_for, service_hardware_wake, HardwareState};
 use self::options::{dispatch, print_refusal, Options, REFUSAL_EXIT};
-use self::runner_host::{DeliveredCleanup, IssuedPlan};
+use self::replay::ReplayHistory;
 use self::startup::{phase_is_recoverable, Context};
 use self::state::{now_epoch, now_iso, read_session_notice, route_json, route_parts, route_source};
 use crate::domain::ProfileEntry;
@@ -24,8 +26,11 @@ use std::time::{Duration, Instant};
 mod session;
 pub use session::{run_session, SessionOptions};
 mod child;
+mod cleanup;
+mod lifecycle;
 mod live;
 mod options;
+mod replay;
 mod runner_host;
 mod startup;
 mod state;
@@ -84,22 +89,13 @@ pub(crate) struct Supervisor {
     lock: lock::LockFd,
     boot_id: String,
     last: Option<LastProfile>,
-    request_history: rpc::RequestHistory,
+    replay: ReplayHistory,
     pending_signal: Option<i32>,
     wake_r: i32,
     wake_w: i32,
-    startup_attempt: usize,
     cgroup_fallback_logged: bool,
-    pending_switch: bool,
-    plan: Option<IssuedPlan>,
-    next_route: Option<Route>,
-    deferred_cleanup: Vec<PathBuf>,
-    delivered: Option<DeliveredCleanup>,
-    backstop: Option<Instant>,
-    ready_nonce: Option<String>,
-    /// The identity of the child that is running now. Mutations over the
-    /// socket are authorized only for this pid, nonce and source.
-    live: rpc::LiveAuthority,
+    session: SessionLifecycle,
+    cleanup: CleanupDelivery,
     trust: rpc::SessionTrust,
     rpc: Option<rpc::RpcServer>,
     session_runner: Option<runner::RunnerServer>,
@@ -135,14 +131,14 @@ fn switch_abort_reason(mode: &str, stragglers_quiet: bool, residue: bool) -> Opt
 
 impl Supervisor {
     fn apply_child_exit(&mut self, exit: runner::ChildExit) -> Result<serde_json::Value, Refusal> {
-        let nonce = self.live.nonce.clone().unwrap_or_default();
-        let source = self.live.source.clone().unwrap_or_default();
+        let nonce = self.session.live.nonce.clone().unwrap_or_default();
+        let source = self.session.live.source.clone().unwrap_or_default();
         let (mode, profile_id) = match source.as_str() {
             protocol::CHOOSER_SOURCE => (CHOOSER_ID, None),
             protocol::ONBOARDING_SOURCE => (ONBOARDING_MODE, None),
             id => ("profile", Some(id.to_string())),
         };
-        let ready = self.ready_nonce.as_deref() == Some(nonce.as_str());
+        let ready = self.session.ready_nonce.as_deref() == Some(nonce.as_str());
         let status = if exit.signal != 0 {
             -exit.signal
         } else {
@@ -193,7 +189,7 @@ impl Supervisor {
                         self.failure_plan(mode, profile_id.as_deref(), &reason)?;
                     if let Some(attempt) = attempt {
                         backoff = self.backoff_delay(attempt);
-                        self.startup_attempt = attempt + 1;
+                        self.session.startup_attempt = attempt + 1;
                     }
                     route = Some(next);
                 }
@@ -223,12 +219,12 @@ impl Supervisor {
         })();
         self.cleanup_runner();
         handled?;
-        self.next_route = route.clone();
+        self.session.next_route = route.clone();
         let phase = protocol::read_state(&self.ctx.session_root)?
             .map(|state| state.phase)
             .unwrap_or_else(|| "stopped".to_string());
-        let marker = self.pending_wipe_set()?;
-        let (cleanup, cleanup_required) = self.deliver_cleanup(marker)?;
+        let marker = CleanupDelivery::pending_wipe_set(&self.ctx.derived)?;
+        let (cleanup, cleanup_required) = self.cleanup.deliver(&self.ctx.derived, marker)?;
         Ok(json!({
             "phase": phase,
             "route": route.as_ref().map(route_json),
@@ -260,7 +256,7 @@ impl Supervisor {
             status,
             raw,
             &self.ctx.profiles,
-            &self.request_history,
+            self.replay.as_rpc(),
         );
         if let Some(reason) = read_error {
             decision.rejected = Some(reason);
@@ -281,32 +277,12 @@ impl Supervisor {
         decision
     }
 
-    fn record_request(
-        &mut self,
-        nonce: &str,
-        request_id: &str,
-        duplicate: &str,
-    ) -> Result<(), Refusal> {
-        match self.request_history.accept(nonce, request_id) {
-            rpc::RequestReplay::Fresh => {}
-            rpc::RequestReplay::Duplicate => return Err(Refusal(duplicate.to_string())),
-            rpc::RequestReplay::Full => {
-                return Err(Refusal(
-                    "session request history is full; restart the session to accept new requests"
-                        .to_string(),
-                ))
-            }
-        }
-        self.request_history.mark_last_request_id(request_id);
-        Ok(())
-    }
-
     fn perform_action(
         &mut self,
         envelope: protocol::ActionEnvelope,
         nonce: &str,
     ) -> Result<ActionRoute, Refusal> {
-        self.record_request(
+        self.replay.record_request(
             nonce,
             &envelope.request.request_id,
             "session request requestId was already consumed",
@@ -334,7 +310,7 @@ impl Supervisor {
                     "action-accepted",
                     json!({"action": envelope.action.as_str(), "source": live_source}),
                 );
-                self.apply_action_cleanup(&outcome.cleanup)?;
+                self.cleanup.queue(&outcome.cleanup)?;
                 if outcome.rebuild {
                     self.refresh()?;
                 }
@@ -407,7 +383,7 @@ impl Supervisor {
                 _ => Route::Profile(source.unwrap_or_default().to_string()),
             });
         }
-        self.record_request(
+        self.replay.record_request(
             nonce,
             &request.request_id,
             "switch request requestId was already consumed",
@@ -460,7 +436,7 @@ impl Supervisor {
             "switch-accepted",
             json!({"source": source.unwrap_or(CHOOSER_ID), "target": request.target_profile_id}),
         );
-        self.pending_switch = true;
+        self.session.pending_switch = true;
         Ok(Route::Profile(request.target_profile_id))
     }
 
@@ -502,7 +478,7 @@ impl Supervisor {
         if mode == "profile" && self.user_count > 1 {
             return Ok((Route::Chooser, None));
         }
-        let attempt = self.startup_attempt;
+        let attempt = self.session.startup_attempt;
         Ok((
             match mode {
                 CHOOSER_ID => Route::Chooser,
