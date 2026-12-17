@@ -634,13 +634,20 @@ fn fragmented_maximum_frames_and_trailing_data_are_served_once() {
         "the complete frame is served exactly once"
     );
     assert_eq!(seen_padding.get(), Some(padding));
-    let mut reply = Vec::new();
-    client.read_to_end(&mut reply).expect("reply");
-    let length = frame_length([reply[0], reply[1], reply[2], reply[3]]);
-    let response: RpcResponse =
-        serde_json::from_slice(&reply[4..4 + length]).expect("response json");
+    let mut header = [0u8; 4];
+    client.read_exact(&mut header).expect("reply header");
+    let length = frame_length(header);
+    let mut body = vec![0u8; length];
+    client.read_exact(&mut body).expect("reply body");
+    let response: RpcResponse = serde_json::from_slice(&body).expect("response json");
     assert_eq!(response.status, Status::Ok);
     assert_eq!(server.pending(), 0, "the one-shot connection is closed");
+    let mut trailing = [0u8; 1];
+    match client.read(&mut trailing) {
+        Ok(0) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::ConnectionReset => {}
+        other => panic!("the one-shot reply must be followed by close only: {other:?}"),
+    }
     let _ = std::fs::remove_dir_all(&root);
 }
 
