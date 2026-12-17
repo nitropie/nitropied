@@ -15,7 +15,6 @@ use crate::events::log_event;
 use crate::proc_source::ProcFacts;
 use crate::protocol::{LastProfile, SwitchRequest};
 use serde_json::json;
-use std::collections::HashSet;
 use std::io::Write;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
@@ -85,8 +84,7 @@ pub(crate) struct Supervisor {
     lock: lock::LockFd,
     boot_id: String,
     last: Option<LastProfile>,
-    seen: HashSet<String>,
-    last_request_id: Option<String>,
+    request_history: rpc::RequestHistory,
     pending_signal: Option<i32>,
     wake_r: i32,
     wake_w: i32,
@@ -175,46 +173,56 @@ impl Supervisor {
                 None,
             )
         };
-        self.cleanup_runner();
         let mut route = None;
         let mut quit = false;
         let mut exit_code = None;
         let mut backoff = 0.0;
-        match decision.outcome {
-            Outcome::Quit => {
-                self.write_state("stopped", None, None, None)?;
-                quit = true;
-                exit_code = Some(0);
-            }
-            Outcome::Exit(code) => {
-                quit = true;
-                exit_code = Some(code);
-            }
-            Outcome::StartupFailure(reason) => {
-                let (next, attempt) = self.failure_plan(mode, profile_id.as_deref(), &reason)?;
-                if let Some(attempt) = attempt {
-                    backoff = self.backoff_delay(attempt);
-                    self.startup_attempt = attempt + 1;
-                }
-                route = Some(next);
-            }
-            Outcome::Switch(request) => {
-                let facts = SwitchFacts {
-                    stragglers_quiet: exit.stragglers_quiet,
-                    residue: exit.residue,
-                };
-                route =
-                    Some(self.perform_switch(request, mode, profile_id.as_deref(), Some(facts))?);
-            }
-            Outcome::Action(envelope) => match self.perform_action(*envelope)? {
-                ActionRoute::Route(next) => route = Some(next),
-                ActionRoute::Quit => {
+        let handled = (|| -> Result<(), Refusal> {
+            match decision.outcome {
+                Outcome::Quit => {
                     self.write_state("stopped", None, None, None)?;
                     quit = true;
                     exit_code = Some(0);
                 }
-            },
-        }
+                Outcome::Exit(code) => {
+                    quit = true;
+                    exit_code = Some(code);
+                }
+                Outcome::StartupFailure(reason) => {
+                    let (next, attempt) =
+                        self.failure_plan(mode, profile_id.as_deref(), &reason)?;
+                    if let Some(attempt) = attempt {
+                        backoff = self.backoff_delay(attempt);
+                        self.startup_attempt = attempt + 1;
+                    }
+                    route = Some(next);
+                }
+                Outcome::Switch(request) => {
+                    let facts = SwitchFacts {
+                        stragglers_quiet: exit.stragglers_quiet,
+                        residue: exit.residue,
+                    };
+                    route = Some(self.perform_switch(
+                        request,
+                        mode,
+                        profile_id.as_deref(),
+                        &nonce,
+                        Some(facts),
+                    )?);
+                }
+                Outcome::Action(envelope) => match self.perform_action(*envelope, &nonce)? {
+                    ActionRoute::Route(next) => route = Some(next),
+                    ActionRoute::Quit => {
+                        self.write_state("stopped", None, None, None)?;
+                        quit = true;
+                        exit_code = Some(0);
+                    }
+                },
+            }
+            Ok(())
+        })();
+        self.cleanup_runner();
+        handled?;
         self.next_route = route.clone();
         let phase = protocol::read_state(&self.ctx.session_root)?
             .map(|state| state.phase)
@@ -252,7 +260,7 @@ impl Supervisor {
             status,
             raw,
             &self.ctx.profiles,
-            &self.seen,
+            &self.request_history,
         );
         if let Some(reason) = read_error {
             decision.rejected = Some(reason);
@@ -273,12 +281,36 @@ impl Supervisor {
         decision
     }
 
+    fn record_request(
+        &mut self,
+        nonce: &str,
+        request_id: &str,
+        duplicate: &str,
+    ) -> Result<(), Refusal> {
+        match self.request_history.accept(nonce, request_id) {
+            rpc::RequestReplay::Fresh => {}
+            rpc::RequestReplay::Duplicate => return Err(Refusal(duplicate.to_string())),
+            rpc::RequestReplay::Full => {
+                return Err(Refusal(
+                    "session request history is full; restart the session to accept new requests"
+                        .to_string(),
+                ))
+            }
+        }
+        self.request_history.mark_last_request_id(request_id);
+        Ok(())
+    }
+
     fn perform_action(
         &mut self,
         envelope: protocol::ActionEnvelope,
+        nonce: &str,
     ) -> Result<ActionRoute, Refusal> {
-        self.seen.insert(envelope.request.request_id.clone());
-        self.last_request_id = Some(envelope.request.request_id.clone());
+        self.record_request(
+            nonce,
+            &envelope.request.request_id,
+            "session request requestId was already consumed",
+        )?;
         let live_source = envelope.source().to_string();
         let outcome = {
             let now = now_iso();
@@ -343,6 +375,7 @@ impl Supervisor {
         request: SwitchRequest,
         mode: &str,
         source: Option<&str>,
+        nonce: &str,
         facts: Option<SwitchFacts>,
     ) -> Result<Route, Refusal> {
         if is_legacy_guest_switch(&request.target_profile_id, source) {
@@ -374,8 +407,11 @@ impl Supervisor {
                 _ => Route::Profile(source.unwrap_or_default().to_string()),
             });
         }
-        self.seen.insert(request.request_id.clone());
-        self.last_request_id = Some(request.request_id.clone());
+        self.record_request(
+            nonce,
+            &request.request_id,
+            "switch request requestId was already consumed",
+        )?;
         // One shared authority predicate with the action protocol: the retained
         // switch request carries no passcode, so a profile that requires a login
         // passcode can only be entered through the chooser prompt (action

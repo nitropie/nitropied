@@ -1,3 +1,7 @@
+use super::cleanups::{
+    DELETE_PENDING_CLEANUPS_FOR_PROFILE_SQL, DELETE_PENDING_CLEANUP_BY_ID_SQL,
+    INSERT_PENDING_CLEANUP_SQL, PENDING_CLEANUPS_SQL,
+};
 use super::reset::{DELETE_DEVICE_STATE_SQL, DEVICE_STATE_VALUE_SQL, LOCKING_MODE_EXCLUSIVE_SQL};
 use super::schema::{
     INSERT_DEVICE_STATE_SQL, INTEGRITY_CHECK_SQL, JOURNAL_DELETE_SQL, JOURNAL_WAL_SQL,
@@ -78,6 +82,13 @@ const INVENTORY: &[SqlConst] = &[
         class: SqlClass::OldSchema,
         sql: "",
         reason: "migration step SQL describing the v3 shapes; covered by the migration tests",
+    },
+    SqlConst {
+        name: "V5_PENDING_PROFILE_CLEANUPS_SQL",
+        file: "schema.rs",
+        class: SqlClass::OldSchema,
+        sql: "",
+        reason: "migration step SQL describing the v4 shapes; covered by the migration tests",
     },
     SqlConst {
         name: "REVISION_SNAPSHOT_PAIRS_SQL",
@@ -168,11 +179,16 @@ const INVENTORY: &[SqlConst] = &[
     SqlConst { name: "INSERT_SIGNUP_SQL", file: "users.rs", class: SqlClass::Prepared, sql: INSERT_SIGNUP_SQL, reason: "" },
     SqlConst { name: "DELETE_USER_SQL", file: "users.rs", class: SqlClass::Prepared, sql: DELETE_USER_SQL, reason: "" },
     SqlConst { name: "SET_ROLE_SQL", file: "users.rs", class: SqlClass::Prepared, sql: SET_ROLE_SQL, reason: "" },
+    SqlConst { name: "INSERT_PENDING_CLEANUP_SQL", file: "cleanups.rs", class: SqlClass::Prepared, sql: INSERT_PENDING_CLEANUP_SQL, reason: "" },
+    SqlConst { name: "PENDING_CLEANUPS_SQL", file: "cleanups.rs", class: SqlClass::Prepared, sql: PENDING_CLEANUPS_SQL, reason: "" },
+    SqlConst { name: "DELETE_PENDING_CLEANUP_BY_ID_SQL", file: "cleanups.rs", class: SqlClass::Prepared, sql: DELETE_PENDING_CLEANUP_BY_ID_SQL, reason: "" },
+    SqlConst { name: "DELETE_PENDING_CLEANUPS_FOR_PROFILE_SQL", file: "cleanups.rs", class: SqlClass::Prepared, sql: DELETE_PENDING_CLEANUPS_FOR_PROFILE_SQL, reason: "" },
 ];
 
 fn production_regions() -> Vec<(&'static str, &'static str)> {
     vec![
         ("mod.rs", include_str!("mod.rs")),
+        ("cleanups.rs", include_str!("cleanups.rs")),
         ("reset.rs", include_str!("reset.rs")),
         ("schema.rs", include_str!("schema.rs")),
         ("settings.rs", include_str!("settings.rs")),

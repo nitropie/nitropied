@@ -326,13 +326,29 @@ fn scrub_child_inherited_env(cmd: &mut Command) {
     cmd.env_remove("NITROPIE_PASSCODE_HASH");
 }
 
+fn check_request_replay(
+    history: &rpc::RequestHistory,
+    nonce: &str,
+    request_id: &str,
+    duplicate: &str,
+) -> Result<(), Refusal> {
+    match history.check(nonce, request_id) {
+        rpc::RequestReplay::Fresh => Ok(()),
+        rpc::RequestReplay::Duplicate => Err(Refusal(duplicate.to_string())),
+        rpc::RequestReplay::Full => Err(Refusal(
+            "session request history is full; restart the session to accept new requests"
+                .to_string(),
+        )),
+    }
+}
+
 pub(super) fn parse_live_request(
     raw: &[u8],
     mode: &str,
     profile_id: Option<&str>,
     nonce: &str,
     profiles: &[ProfileEntry],
-    seen: &HashSet<String>,
+    history: &rpc::RequestHistory,
 ) -> Result<LiveRequest, Refusal> {
     let value = protocol::strict_json(raw, "session-request")?;
     let schema = value
@@ -365,11 +381,12 @@ pub(super) fn parse_live_request(
                 "session request source does not match the live child".into(),
             ));
         }
-        if seen.contains(&envelope.request.request_id) {
-            return Err(Refusal(
-                "session request requestId was already consumed".into(),
-            ));
-        }
+        check_request_replay(
+            history,
+            nonce,
+            &envelope.request.request_id,
+            "session request requestId was already consumed",
+        )?;
         let self_delete = envelope.action == protocol::Action::DeleteUser
             && envelope.request.target_user_id.as_deref() == Some(envelope.source());
         if envelope.action.needs_socket()
@@ -460,11 +477,12 @@ pub(super) fn parse_live_request(
             "switch request requestId is not a 32-hex value".into(),
         ));
     }
-    if seen.contains(&request.request_id) {
-        return Err(Refusal(
-            "switch request requestId was already consumed".into(),
-        ));
-    }
+    check_request_replay(
+        history,
+        nonce,
+        &request.request_id,
+        "switch request requestId was already consumed",
+    )?;
     if !request.idle {
         return Err(Refusal("switch request idle flag is not true".into()));
     }
@@ -500,7 +518,7 @@ pub(super) fn decide_exit(
     status: i32,
     raw: Option<&[u8]>,
     profiles: &[ProfileEntry],
-    seen: &HashSet<String>,
+    history: &rpc::RequestHistory,
 ) -> ExitDecision {
     if status == protocol::SWITCH_EXIT {
         let Some(raw) = raw else {
@@ -511,7 +529,7 @@ pub(super) fn decide_exit(
                 crashed: None,
             };
         };
-        return match parse_live_request(raw, mode, profile_id, nonce, profiles, seen) {
+        return match parse_live_request(raw, mode, profile_id, nonce, profiles, history) {
             Ok(LiveRequest::Switch(request)) => ExitDecision {
                 outcome: Outcome::Switch(request),
                 rejected: None,

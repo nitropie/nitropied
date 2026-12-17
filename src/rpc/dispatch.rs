@@ -20,6 +20,87 @@ use crate::system_ops::CommandRunner;
 use std::collections::HashSet;
 use std::path::Path;
 
+/// Hard cap on request IDs retained for one live session nonce. When the
+/// session reaches the cap, new request IDs are refused until restart instead
+/// of evicting a still-valid ID.
+pub const MAX_SESSION_REQUEST_IDS: usize = 4096;
+
+/// The replay decision for an incoming request ID.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RequestReplay {
+    Fresh,
+    Duplicate,
+    Full,
+}
+
+/// Consumed request IDs scoped to the active live session nonce, plus the
+/// durable last request ID loaded from `session-state.json`.
+#[derive(Debug, Default)]
+pub struct RequestHistory {
+    last_request_id: Option<String>,
+    session_nonce: Option<String>,
+    request_ids: HashSet<String>,
+}
+
+impl RequestHistory {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn adopt_last_request_id(&mut self, request_id: Option<String>) {
+        self.last_request_id = request_id;
+    }
+
+    pub(crate) fn last_request_id(&self) -> Option<&str> {
+        self.last_request_id.as_deref()
+    }
+
+    pub(crate) fn begin_session(&mut self, nonce: &str) {
+        self.session_nonce = Some(nonce.to_string());
+        self.request_ids.clear();
+    }
+
+    pub(crate) fn end_session(&mut self) {
+        self.session_nonce = None;
+        self.request_ids.clear();
+    }
+
+    fn contains(&self, nonce: &str, request_id: &str) -> bool {
+        self.last_request_id.as_deref() == Some(request_id)
+            || (self.session_nonce.as_deref() == Some(nonce)
+                && self.request_ids.contains(request_id))
+    }
+
+    pub(crate) fn check(&self, nonce: &str, request_id: &str) -> RequestReplay {
+        if self.contains(nonce, request_id) {
+            return RequestReplay::Duplicate;
+        }
+        if self.session_nonce.as_deref() == Some(nonce)
+            && self.request_ids.len() >= MAX_SESSION_REQUEST_IDS
+        {
+            return RequestReplay::Full;
+        }
+        RequestReplay::Fresh
+    }
+
+    pub(crate) fn accept(&mut self, nonce: &str, request_id: &str) -> RequestReplay {
+        match self.check(nonce, request_id) {
+            RequestReplay::Fresh => {}
+            replay => return replay,
+        }
+        if self.session_nonce.as_deref() != Some(nonce) {
+            self.session_nonce = Some(nonce.to_string());
+            self.request_ids.clear();
+        }
+        self.request_ids.insert(request_id.to_string());
+        RequestReplay::Fresh
+    }
+
+    pub(crate) fn mark_last_request_id(&mut self, request_id: &str) {
+        self.last_request_id = Some(request_id.to_string());
+    }
+}
+
 /// Everything an RPC action needs that is not the wire request: the live
 /// device database and the paths the action may touch. The daemon builds this
 /// from its derived configuration; the tests build it from a temporary fixture.
@@ -61,7 +142,7 @@ pub fn dispatch(
     request: &RpcRequest,
     trust: &SessionTrust,
     live: &LiveAuthority,
-    seen: &mut HashSet<String>,
+    history: &mut RequestHistory,
     context: &LiveContext<'_>,
 ) -> Result<Dispatched, Refusal> {
     let op = match request.op() {
@@ -163,7 +244,7 @@ pub fn dispatch(
             ),
             refresh: false,
         }),
-        Op::Live(action) => match execute_live_action(action, request, live, seen, context)? {
+        Op::Live(action) => match execute_live_action(action, request, live, history, context)? {
             LiveExecution::Applied { result, outcome } => Ok(Dispatched::Applied {
                 response: RpcResponse::ok(&request.request_id, result),
                 action,
@@ -192,7 +273,7 @@ pub fn execute_live_action(
     action: Action,
     request: &RpcRequest,
     live: &LiveAuthority,
-    seen: &mut HashSet<String>,
+    history: &mut RequestHistory,
     context: &LiveContext<'_>,
 ) -> Result<LiveExecution, Refusal> {
     let source = request.source_profile_id.as_deref().unwrap_or("");
@@ -218,10 +299,20 @@ pub fn execute_live_action(
         Ok(envelope) => envelope,
         Err(err) => return Ok(LiveExecution::Refused(err.0)),
     };
-    if !seen.insert(request.request_id.clone()) {
-        return Ok(LiveExecution::Refused(
-            "rpc requestId was already consumed".to_string(),
-        ));
+    let nonce = request.session_nonce.as_deref().unwrap_or("");
+    match history.accept(nonce, &request.request_id) {
+        RequestReplay::Fresh => {}
+        RequestReplay::Duplicate => {
+            return Ok(LiveExecution::Refused(
+                "rpc requestId was already consumed".to_string(),
+            ))
+        }
+        RequestReplay::Full => {
+            return Ok(LiveExecution::Refused(
+                "session request history is full; restart the session to accept new requests"
+                    .to_string(),
+            ))
+        }
     }
     let live_source = envelope.source().to_string();
     let action_context = ActionContext {

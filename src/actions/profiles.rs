@@ -242,8 +242,8 @@ pub(super) fn delete_user(
             "the last admin profile cannot be deleted".to_string(),
         ));
     }
-    device.delete_user(&actor_id, target)?;
-    let cleanup = vec![context.profiles_root.join(target)];
+    device.delete_user(&actor_id, target, context.now)?;
+    let cleanup = Vec::new();
     let remaining = device.user_count()?;
     let route = if remaining == 0 {
         RouteHint::Onboarding

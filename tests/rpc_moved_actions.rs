@@ -13,7 +13,6 @@ use nitropied::rpc::{
     RpcResponse, RpcServer, Status,
 };
 use nitropied::system_ops::SystemRunner;
-use std::collections::HashSet;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -74,7 +73,7 @@ struct Fixture {
     backups: PathBuf,
     db: PathBuf,
     live: LiveAuthority,
-    seen: HashSet<String>,
+    history: rpc::RequestHistory,
     seed_defaults: Vec<SettingValue>,
     runner: SystemRunner,
     next_id: u64,
@@ -105,7 +104,7 @@ impl Fixture {
                 source: Some(ADMIN_ID.to_string()),
                 nonce: Some(NONCE.to_string()),
             },
-            seen: HashSet::new(),
+            history: rpc::RequestHistory::new(),
             seed_defaults: vec![setting("Theme", "string", "linear")],
             runner: SystemRunner::new(),
             next_id: 0,
@@ -146,7 +145,7 @@ fn round_trip(server: &mut RpcServer, request: &RpcRequest, fixture: &mut Fixtur
     let client = std::thread::spawn(move || {
         rpc::call(&path, &outbound, Duration::from_secs(10)).expect("rpc call")
     });
-    let mut seen = std::mem::take(&mut fixture.seen);
+    let mut history = std::mem::take(&mut fixture.history);
     let live = fixture.live.clone();
     let context = LiveContext {
         device_db: &fixture.db,
@@ -183,7 +182,7 @@ fn round_trip(server: &mut RpcServer, request: &RpcRequest, fixture: &mut Fixtur
                 request,
                 &rpc::SessionTrust::legacy(nitropied::sys::geteuid()),
                 &live,
-                &mut seen,
+                &mut history,
                 &context,
             )
             .expect("dispatch");
@@ -201,11 +200,11 @@ fn round_trip(server: &mut RpcServer, request: &RpcRequest, fixture: &mut Fixtur
             assert_eq!(client_response.request_id, request.request_id);
             assert_eq!(client_response.status, handler.status);
             assert_eq!(client_response.error, handler.error);
-            fixture.seen = seen;
+            fixture.history = history;
             return client_response;
         }
     }
-    fixture.seen = seen;
+    fixture.history = history;
     panic!("the daemon never served {request:?}");
 }
 
@@ -310,6 +309,84 @@ fn delete_a_non_self_user_over_the_socket() {
     assert_eq!(response.status, Status::Ok, "{:?}", response.error);
     assert_eq!(fixture.open().user_count().expect("count"), 1);
     assert!(fixture.open().user_by_id(USER_ID).expect("query").is_none());
+    let pending = fixture
+        .open()
+        .pending_profile_cleanups()
+        .expect("pending cleanups");
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].profile_id, USER_ID);
+}
+
+#[test]
+fn duplicate_and_stale_rpc_requests_are_rejected_over_the_socket() {
+    let mut fixture = Fixture::new("replay-rpc-socket");
+    let mut server = RpcServer::bind(
+        &fixture.session,
+        (nitropied::sys::geteuid(), nitropied::sys::getegid()),
+    )
+    .expect("bind");
+    let request = fixture.request(
+        "update-profile",
+        RpcPayload {
+            display_name: Some("Once".to_string()),
+            avatar: Some("cat".to_string()),
+            ..RpcPayload::default()
+        },
+    );
+    let first = round_trip(&mut server, &request, &mut fixture);
+    assert_eq!(first.status, Status::Ok, "{:?}", first.error);
+    let duplicate = round_trip(&mut server, &request, &mut fixture);
+    assert_eq!(duplicate.status, Status::Refused);
+    assert_eq!(
+        duplicate.error.as_deref(),
+        Some("rpc requestId was already consumed")
+    );
+    assert_eq!(
+        fixture
+            .open()
+            .user_by_id(ADMIN_ID)
+            .expect("user")
+            .expect("row")
+            .display_name,
+        "Once"
+    );
+
+    let mut stale = fixture.request(
+        "update-profile",
+        RpcPayload {
+            display_name: Some("Stale".to_string()),
+            avatar: Some("cat".to_string()),
+            ..RpcPayload::default()
+        },
+    );
+    stale.session_nonce = Some("00000000000000000000000000000000".to_string());
+    let refused = round_trip(&mut server, &stale, &mut fixture);
+    assert_eq!(refused.status, Status::Refused);
+    assert_eq!(
+        refused.error.as_deref(),
+        Some("rpc nonce does not match the live child")
+    );
+    assert_eq!(
+        fixture
+            .open()
+            .user_by_id(ADMIN_ID)
+            .expect("user")
+            .expect("row")
+            .display_name,
+        "Once"
+    );
+    stale.session_nonce = Some(NONCE.to_string());
+    let retried = round_trip(&mut server, &stale, &mut fixture);
+    assert_eq!(retried.status, Status::Ok, "{:?}", retried.error);
+    assert_eq!(
+        fixture
+            .open()
+            .user_by_id(ADMIN_ID)
+            .expect("user")
+            .expect("row")
+            .display_name,
+        "Stale"
+    );
 }
 
 #[test]

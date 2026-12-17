@@ -647,24 +647,23 @@ fn delete_user_enforces_ownership_and_the_last_admin_guard() {
         other => panic!("a user-supplied delete passcode must be refused: {other:?}"),
     }
 
-    // An admin deletes another user: the row and the tree go, the session stays.
+    // An admin delete queues the durable cleanup and keeps the session.
     let mut value = request("delete-user", ADMIN_ID);
     value["targetUserId"] = json!(USER_ID);
     value["passcode"] = json!(PASSCODE);
     let outcome = perform(&envelope(value), ADMIN_ID, &context).expect("delete user");
     assert_eq!(outcome.route, RouteHint::Profile(ADMIN_ID.to_string()));
     assert!(outcome.rebuild);
-    assert_eq!(outcome.cleanup, vec![fixture.profiles.join(USER_ID)]);
-    fixture.apply_cleanup(&outcome);
-    assert!(!fixture.profiles.join(USER_ID).exists());
+    assert!(outcome.cleanup.is_empty());
+    assert!(fixture.profiles.join(USER_ID).exists());
     let device = Device::open(&fixture.database()).expect("open");
     assert!(device.user_by_id(USER_ID).expect("read").is_none());
+    let pending = device.pending_profile_cleanups().expect("pending cleanups");
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].profile_id, USER_ID);
 
-    // A user deletes itself: the session returns to the chooser.
-    fixture.profile_dir(USER_ID);
-    let mut value = request("delete-user", USER_ID);
-    value["targetUserId"] = json!(USER_ID);
-    // Re-create the user row for the self-delete path.
+    // Re-creating the profile protects it from the stale cleanup until it is
+    // deleted again; the second deletion queues its own row.
     let connection = rusqlite::Connection::open(fixture.database()).expect("open raw");
     connection
         .execute(
@@ -674,10 +673,19 @@ fn delete_user_enforces_ownership_and_the_last_admin_guard() {
             params![USER_ID, NOW],
         )
         .expect("reinsert");
+    assert!(device
+        .pending_profile_cleanups()
+        .expect("active profile protected")
+        .is_empty());
+    let mut value = request("delete-user", USER_ID);
+    value["targetUserId"] = json!(USER_ID);
     let outcome = perform(&envelope(value), USER_ID, &context).expect("self delete");
     assert_eq!(outcome.route, RouteHint::Chooser);
-    fixture.apply_cleanup(&outcome);
-    assert!(!fixture.profiles.join(USER_ID).exists());
+    assert!(outcome.cleanup.is_empty());
+    let pending = device.pending_profile_cleanups().expect("pending cleanups");
+    assert_eq!(pending.len(), 2);
+    assert!(pending.iter().all(|cleanup| cleanup.profile_id == USER_ID));
+    assert!(fixture.profiles.join(USER_ID).exists());
 }
 
 #[test]

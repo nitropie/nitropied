@@ -21,7 +21,7 @@ use nitropied::rpc::{
     RpcResponse, RpcServer, Status, Topic,
 };
 use nitropied::system_ops::SystemRunner;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -1144,7 +1144,7 @@ struct Session {
     server: RpcServer,
     db: PathBuf,
     live: LiveAuthority,
-    seen: HashSet<String>,
+    history: rpc::RequestHistory,
     root: PathBuf,
     last_snapshot: Option<BluetoothSnapshot>,
     events: Vec<Event>,
@@ -1202,7 +1202,7 @@ impl Session {
                 source: Some(nitropied::protocol::CHOOSER_SOURCE.to_string()),
                 nonce: Some(NONCE.to_string()),
             },
-            seen: HashSet::new(),
+            history: rpc::RequestHistory::new(),
             root,
             last_snapshot: None,
             events: Vec::new(),
@@ -1249,7 +1249,7 @@ impl Session {
             handle,
             db,
             live,
-            seen,
+            history,
             latest,
             wake_rx,
             snapshot_rx,
@@ -1277,7 +1277,7 @@ impl Session {
         let _ = nitropied::sys::poll(&mut wait, 20);
         let mut handler = |cred: &PeerCred, request: &RpcRequest| {
             *served += 1;
-            handle_request(cred, request, handle, db, live, seen, latest)
+            handle_request(cred, request, handle, db, live, history, latest)
         };
         server.service(&wait, &slots, Instant::now(), &mut handler);
         if wait[wake_index].revents & libc::POLLIN != 0 {
@@ -1502,7 +1502,7 @@ fn handle_request(
     handle: &Arc<BluetoothHandle>,
     device_db: &Path,
     live: &LiveAuthority,
-    seen: &mut HashSet<String>,
+    history: &mut rpc::RequestHistory,
     latest: &Arc<RwLock<serde_json::Value>>,
 ) -> Handled {
     let trust = rpc::SessionTrust::legacy(nitropied::sys::geteuid());
@@ -1553,7 +1553,7 @@ fn handle_request(
         bluetooth: handle.as_ref(),
         wifi: &nitropied::wifi::NoWifi,
     };
-    match rpc::dispatch(&effective, request, &trust, live, seen, &context) {
+    match rpc::dispatch(&effective, request, &trust, live, history, &context) {
         Ok(Dispatched::Reply { response, .. }) | Ok(Dispatched::Applied { response, .. }) => {
             Handled::Reply(response)
         }

@@ -859,8 +859,9 @@ fn device_db_file_names(root: &Path) -> Vec<String> {
 }
 
 /// Asserts the migrated database carries the current schema (identical to a
-/// fresh create), version 4, no foreign key violations, and exactly the
-/// expected backup files, each a verified 0600 copy at its source version.
+/// fresh create), the current schema version, no foreign key violations, and
+/// exactly the expected backup files, each a verified 0600 copy at its source
+/// version.
 /// Compares the migrated database's schema against a fresh create. Compared
 /// as sorted multisets: the v2->v3 rebuild drops the last AUTOINCREMENT table
 /// and re-creates sqlite_sequence, so the migrated database lists the same
@@ -974,7 +975,7 @@ fn migration_from_v1_lands_on_the_current_schema_with_all_backups() {
             .expect("sequence");
         assert_eq!(restored, sequence);
     }
-    assert_migrated_lands_on_the_current_schema(&path, &root, &fresh_root, &[1, 2, 3]);
+    assert_migrated_lands_on_the_current_schema(&path, &root, &fresh_root, &[1, 2, 3, 4]);
     let _ = std::fs::remove_dir_all(&root);
     let _ = std::fs::remove_dir_all(&fresh_root);
 }
@@ -1035,14 +1036,14 @@ fn migration_from_v2_lands_on_the_current_schema_with_all_backups() {
             .expect("sequence");
         assert_eq!(restored, sequence);
     }
-    assert_migrated_lands_on_the_current_schema(&path, &root, &fresh_root, &[2, 3]);
+    assert_migrated_lands_on_the_current_schema(&path, &root, &fresh_root, &[2, 3, 4]);
     let _ = std::fs::remove_dir_all(&root);
     let _ = std::fs::remove_dir_all(&fresh_root);
 }
 
 /// Builds the version-3 shape a prior install left behind: the current schema
-/// minus the device_state table, marked version 3, with the settings, history
-/// and sequence a real install would carry.
+/// minus the device_state and pending_profile_cleanups tables, marked version
+/// 3, with the settings, history and sequence a real install would carry.
 fn create_v3_from_fresh(
     root: &Path,
     seeds: &[SettingValue],
@@ -1050,14 +1051,38 @@ fn create_v3_from_fresh(
     now: &str,
 ) -> PathBuf {
     let path = Device::path_for(root);
-    Device::create(&path, seeds, users, now).expect("fresh v4 database");
+    Device::create(&path, seeds, users, now).expect("fresh database");
     let connection = raw(&path);
     connection
         .execute("DROP TABLE device_state", [])
         .expect("drop the v4 table");
     connection
+        .execute("DROP TABLE pending_profile_cleanups", [])
+        .expect("drop the v5 table");
+    connection
         .pragma_update(None, "user_version", 3)
         .expect("v3 version");
+    path
+}
+
+/// Builds the version-4 shape a prior install left behind: the current schema
+/// minus pending_profile_cleanups, marked version 4, with the settings,
+/// history, users and sequence a real install would carry.
+fn create_v4_from_fresh(
+    root: &Path,
+    seeds: &[SettingValue],
+    users: &[NewUser],
+    now: &str,
+) -> PathBuf {
+    let path = Device::path_for(root);
+    Device::create(&path, seeds, users, now).expect("fresh database");
+    let connection = raw(&path);
+    connection
+        .execute("DROP TABLE pending_profile_cleanups", [])
+        .expect("drop the v5 table");
+    connection
+        .pragma_update(None, "user_version", 4)
+        .expect("v4 version");
     path
 }
 
@@ -1088,8 +1113,57 @@ fn migration_from_v3_lands_on_the_current_schema_with_all_backups() {
             )
             .expect("settings kept");
         assert_eq!(settings, 1);
+        let cleanups: i64 = connection
+            .query_row("SELECT COUNT(*) FROM pending_profile_cleanups", [], |row| {
+                row.get(0)
+            })
+            .expect("pending cleanup table");
+        assert_eq!(cleanups, 0);
     }
-    assert_migrated_lands_on_the_current_schema(&path, &root, &fresh_root, &[3]);
+    assert_migrated_lands_on_the_current_schema(&path, &root, &fresh_root, &[3, 4]);
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(&fresh_root);
+}
+
+#[test]
+fn migration_from_v4_lands_on_the_current_schema_with_all_backups() {
+    let root = scratch("migrate-b-v4");
+    let fresh_root = scratch("migrate-b-v4-fresh");
+    let path = create_v4_from_fresh(
+        &root,
+        &[seed("Theme", "string", "linear")],
+        &passcode_users(),
+        NOW,
+    );
+
+    migrate(&path).expect("migrate from v4");
+
+    {
+        let connection = raw(&path);
+        let cleanups: i64 = connection
+            .query_row("SELECT COUNT(*) FROM pending_profile_cleanups", [], |row| {
+                row.get(0)
+            })
+            .expect("pending cleanup table");
+        assert_eq!(cleanups, 0);
+        let users: i64 = connection
+            .query_row("SELECT COUNT(*) FROM users", [], |row| row.get(0))
+            .expect("users kept");
+        assert_eq!(users, 2);
+        let settings: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM global_settings WHERE key = 'Theme'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("settings kept");
+        assert_eq!(settings, 1);
+        let device_state: i64 = connection
+            .query_row("SELECT COUNT(*) FROM device_state", [], |row| row.get(0))
+            .expect("device state kept");
+        assert_eq!(device_state, 0);
+    }
+    assert_migrated_lands_on_the_current_schema(&path, &root, &fresh_root, &[4]);
     let _ = std::fs::remove_dir_all(&root);
     let _ = std::fs::remove_dir_all(&fresh_root);
 }

@@ -11,6 +11,7 @@ pub(super) struct IssuedPlan {
 
 pub(super) struct DeliveredCleanup {
     queued: Vec<PathBuf>,
+    pending_ids: Vec<i64>,
     marker: bool,
 }
 
@@ -40,15 +41,28 @@ impl Supervisor {
         } else {
             Vec::new()
         };
+        let device = crate::device::Device::open(&self.ctx.derived.device_db_path())?;
+        let pending = device.pending_profile_cleanups()?;
+        let pending_ids: Vec<i64> = pending.iter().map(|cleanup| cleanup.id).collect();
+        for cleanup in &pending {
+            if !crate::domain::is_uuid4(&cleanup.profile_id) {
+                continue;
+            }
+            let path = self.ctx.derived.profiles_root.join(&cleanup.profile_id);
+            if !paths.contains(&path) {
+                paths.push(path);
+            }
+        }
         for path in &self.deferred_cleanup {
             if !paths.contains(path) {
                 paths.push(path.clone());
             }
         }
-        let cleanup_required = marker || !paths.is_empty();
+        let cleanup_required = marker || !pending_ids.is_empty() || !paths.is_empty();
         self.delivered = if cleanup_required {
             Some(DeliveredCleanup {
                 queued: self.deferred_cleanup.clone(),
+                pending_ids,
                 marker,
             })
         } else {
@@ -67,6 +81,7 @@ impl Supervisor {
         self.delivered = None;
         self.backstop = None;
         self.ready_nonce = None;
+        self.request_history.end_session();
         let Supervisor {
             live,
             rpc,
@@ -147,6 +162,7 @@ impl runner::RunnerHost for Supervisor {
         );
         self.plan = Some(issued);
         self.ready_nonce = None;
+        self.request_history.begin_session(&plan.nonce);
         let (cleanup, cleanup_required) = self.deliver_cleanup(false)?;
         Ok(session_result_json(
             Some((&route, &plan)),
@@ -290,9 +306,12 @@ impl runner::RunnerHost for Supervisor {
         let Some(delivered) = self.delivered.take() else {
             return Ok(json!({"cleared": true}));
         };
-        if delivered.marker {
+        if !delivered.pending_ids.is_empty() || delivered.marker {
             let device = crate::device::Device::open(&self.ctx.derived.device_db_path())?;
-            if device.pending_wipe()?.is_some() {
+            if !delivered.pending_ids.is_empty() {
+                device.acknowledge_profile_cleanups(&delivered.pending_ids)?;
+            }
+            if delivered.marker && device.pending_wipe()?.is_some() {
                 device.clear_pending_wipe()?;
                 log_event("pending-wipe-cleared", json!({"when": "runner"}));
             }

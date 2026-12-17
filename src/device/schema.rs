@@ -74,6 +74,12 @@ CREATE TABLE device_state (
     key        TEXT PRIMARY KEY,
     value_text TEXT NOT NULL
 );
+
+CREATE TABLE pending_profile_cleanups (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    profile_id TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
 "#;
 
 /// Upgrades a device database to the current schema one step at a time, after
@@ -87,7 +93,7 @@ pub fn migrate(path: &Path) -> Result<(), Refusal> {
 /// The SQL each migration step runs before its hook. The v2 step rewrites the
 /// two removed keys in the live table; the v3 step adds the users ordering
 /// columns and its hook rebuilds the three tables; the v4 step creates
-/// device_state.
+/// device_state; the v5 step creates pending_profile_cleanups.
 /// The version-1 to version-2 step: rewrite the two removed keys in the live
 /// table and in every stored revision snapshot (the latter in the hook). The
 /// old key wins when both exist. Without the snapshot rewrite a rollback to a
@@ -162,6 +168,12 @@ const V4_DEVICE_STATE_SQL: &str = "CREATE TABLE device_state (
                  value_text TEXT NOT NULL
              );";
 
+const V5_PENDING_PROFILE_CLEANUPS_SQL: &str = "CREATE TABLE pending_profile_cleanups (
+                 id         INTEGER PRIMARY KEY AUTOINCREMENT,
+                 profile_id TEXT NOT NULL,
+                 created_at TEXT NOT NULL
+             );";
+
 /// The device database's upgrade path. Device databases were always created at
 /// version 1 or later, so version 1 is the oldest step source; fresh databases
 /// are created at the current version from `SCHEMA_SQL` without these steps.
@@ -181,6 +193,11 @@ const MIGRATIONS: Plan = Plan {
         },
         Step {
             sql: V4_DEVICE_STATE_SQL,
+            hook: None,
+            foreign_keys: ForeignKeys::Enforced,
+        },
+        Step {
+            sql: V5_PENDING_PROFILE_CLEANUPS_SQL,
             hook: None,
             foreign_keys: ForeignKeys::Enforced,
         },

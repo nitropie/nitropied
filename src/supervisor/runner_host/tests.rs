@@ -943,7 +943,7 @@ fn a_single_permanent_profile_cannot_log_out_to_the_chooser() {
         Some(&id),
         &nonce,
         &supervisor.ctx.profiles,
-        &HashSet::new(),
+        &crate::rpc::RequestHistory::new(),
     ) {
         Ok(_) => panic!("single-profile logout was accepted"),
         Err(error) => error,
@@ -1094,7 +1094,7 @@ fn disconnect_before_child_started_keeps_the_queued_route_until_started() {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn session_child_exited_delete_user_defers_the_profile_tree() {
+fn session_child_exited_delete_user_delivers_the_persisted_profile_cleanup() {
     let (mut supervisor, root) = temp_supervisor_with("exit-delete", true);
     seed_admin(&mut supervisor);
     let now = "2026-12-01T00:00:00Z";
@@ -1134,10 +1134,24 @@ fn session_child_exited_delete_user_defers_the_profile_tree() {
     );
     assert_eq!(exited["cleanupRequired"], serde_json::json!(true));
     assert!(tree.exists());
-    assert_eq!(supervisor.deferred_cleanup, vec![tree.clone()]);
+    assert!(supervisor.deferred_cleanup.is_empty());
+    let device = crate::device::Device::open(&supervisor.ctx.derived.device_db_path())
+        .expect("reopen device");
+    assert_eq!(
+        device.pending_profile_cleanups().expect("pending").len(),
+        1,
+        "the cleanup is durable until acknowledged"
+    );
+    drop(device);
     supervisor.session_cleanup_done().expect("cleanup done");
     assert!(supervisor.deferred_cleanup.is_empty());
     assert!(tree.exists());
+    let device = crate::device::Device::open(&supervisor.ctx.derived.device_db_path())
+        .expect("reopen device");
+    assert!(device
+        .pending_profile_cleanups()
+        .expect("pending")
+        .is_empty());
     drop(supervisor);
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -1413,5 +1427,402 @@ fn child_exit_under_the_marker_requires_cleanup_even_with_empty_roots() {
         serde_json::json!({"cleared": true})
     );
     drop(supervisor);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[cfg(target_os = "linux")]
+fn admin_id(supervisor: &Supervisor) -> String {
+    supervisor
+        .ctx
+        .derived
+        .profiles
+        .iter()
+        .find(|profile| profile.role == "admin")
+        .map(|profile| profile.id.clone())
+        .expect("admin profile")
+}
+
+#[cfg(target_os = "linux")]
+fn create_user_and_tree(supervisor: &mut Supervisor, name: &str) -> (String, PathBuf) {
+    let now = "2026-12-01T00:00:00Z";
+    let mut device =
+        crate::device::Device::open(&supervisor.ctx.derived.device_db_path()).expect("device");
+    let user = device
+        .create_user(name, "cat", Some("123456"), now)
+        .expect("create user");
+    let tree = supervisor.ctx.derived.profiles_root.join(&user.id);
+    std::fs::create_dir_all(&tree).expect("profile tree");
+    std::fs::write(tree.join("save"), b"data").expect("profile file");
+    drop(device);
+    supervisor.refresh().expect("refresh after create");
+    (user.id, tree)
+}
+
+#[cfg(target_os = "linux")]
+fn queue_delete(supervisor: &mut Supervisor, user_id: &str) {
+    let admin = admin_id(supervisor);
+    let now = "2026-12-01T00:00:01Z";
+    let mut device =
+        crate::device::Device::open(&supervisor.ctx.derived.device_db_path()).expect("device");
+    device
+        .delete_user(&admin, user_id, now)
+        .expect("queue delete");
+    drop(device);
+    supervisor.refresh().expect("refresh after delete");
+}
+
+#[cfg(target_os = "linux")]
+fn pending_ids(supervisor: &Supervisor) -> Vec<i64> {
+    crate::device::Device::open(&supervisor.ctx.derived.device_db_path())
+        .expect("device")
+        .pending_profile_cleanups()
+        .expect("pending")
+        .into_iter()
+        .map(|cleanup| cleanup.id)
+        .collect()
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn persisted_profile_cleanup_is_redelivered_after_restart_until_acknowledged() {
+    let (mut supervisor, root) = temp_supervisor_with("cleanup-persist", true);
+    seed_admin(&mut supervisor);
+    let (user_id, tree) = create_user_and_tree(&mut supervisor, "Deleted");
+    queue_delete(&mut supervisor, &user_id);
+    let ids = pending_ids(&supervisor);
+    assert_eq!(ids.len(), 1);
+    let first = plan_route(&mut supervisor, Route::Chooser);
+    assert_eq!(first["cleanupRequired"], serde_json::json!(true));
+    assert_eq!(
+        first["cleanupPaths"],
+        serde_json::json!([tree.to_string_lossy()])
+    );
+    assert_eq!(pending_ids(&supervisor), ids);
+    std::fs::remove_dir_all(&tree).expect("remove before acknowledgement");
+    drop(supervisor);
+
+    let mut reopened = supervisor_at(&root, "cleanup-persist");
+    assert_eq!(pending_ids(&reopened), ids);
+    reopened.next_route = Some(Route::Chooser);
+    let second = reopened.session_next().expect("redelivery");
+    assert_eq!(second["cleanupRequired"], serde_json::json!(true));
+    assert_eq!(
+        second["cleanupPaths"],
+        serde_json::json!([tree.to_string_lossy()])
+    );
+    assert_eq!(
+        reopened
+            .session_cleanup_done()
+            .expect("acknowledge the batch"),
+        serde_json::json!({"cleared": true})
+    );
+    assert!(pending_ids(&reopened).is_empty());
+    assert_eq!(
+        reopened
+            .session_cleanup_done()
+            .expect("duplicate acknowledgement is idempotent"),
+        serde_json::json!({"cleared": true})
+    );
+    assert!(pending_ids(&reopened).is_empty());
+    reopened.next_route = Some(Route::Chooser);
+    let next = reopened.session_next().expect("next plan");
+    assert_eq!(next["cleanupPaths"], serde_json::json!([]));
+    assert_eq!(next["cleanupRequired"], serde_json::json!(false));
+    drop(reopened);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn cleanup_acknowledgement_deletes_only_the_delivered_batch_and_preserves_later_deletions() {
+    let (mut supervisor, root) = temp_supervisor_with("cleanup-batch", true);
+    seed_admin(&mut supervisor);
+    let (first_id, first_tree) = create_user_and_tree(&mut supervisor, "First");
+    queue_delete(&mut supervisor, &first_id);
+    let first_batch = pending_ids(&supervisor);
+    assert_eq!(first_batch.len(), 1);
+    let first = plan_route(&mut supervisor, Route::Chooser);
+    assert_eq!(
+        first["cleanupPaths"],
+        serde_json::json!([first_tree.to_string_lossy()])
+    );
+    assert_eq!(first["cleanupRequired"], serde_json::json!(true));
+
+    let (second_id, second_tree) = create_user_and_tree(&mut supervisor, "Second");
+    queue_delete(&mut supervisor, &second_id);
+    let both = pending_ids(&supervisor);
+    assert_eq!(both.len(), 2);
+    assert_eq!(both[0], first_batch[0]);
+
+    supervisor
+        .session_cleanup_done()
+        .expect("acknowledge the delivered batch");
+    assert_eq!(
+        pending_ids(&supervisor),
+        vec![both[1]],
+        "the later deletion must stay queued"
+    );
+    let second = plan_route(&mut supervisor, Route::Chooser);
+    assert_eq!(
+        second["cleanupPaths"],
+        serde_json::json!([second_tree.to_string_lossy()])
+    );
+    assert_eq!(second["cleanupRequired"], serde_json::json!(true));
+    supervisor
+        .session_cleanup_done()
+        .expect("acknowledge the second batch");
+    assert!(pending_ids(&supervisor).is_empty());
+    drop(supervisor);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn stale_cleanup_never_delivers_an_active_or_recreated_profile() {
+    let (mut supervisor, root) = temp_supervisor_with("cleanup-active", true);
+    seed_admin(&mut supervisor);
+    let (user_id, tree) = create_user_and_tree(&mut supervisor, "Recreated");
+    let connection =
+        rusqlite::Connection::open(supervisor.ctx.derived.device_db_path()).expect("raw");
+    connection
+        .execute(
+            "INSERT INTO pending_profile_cleanups (profile_id, created_at) VALUES (?1, 'stale')",
+            rusqlite::params![user_id],
+        )
+        .expect("stale active row");
+    drop(connection);
+    let delivery = plan_route(&mut supervisor, Route::Chooser);
+    assert_eq!(
+        delivery["cleanupPaths"],
+        serde_json::json!([]),
+        "an active profile must not be delivered for cleanup"
+    );
+    assert_eq!(delivery["cleanupRequired"], serde_json::json!(false));
+    assert!(tree.exists());
+
+    queue_delete(&mut supervisor, &user_id);
+    let connection =
+        rusqlite::Connection::open(supervisor.ctx.derived.device_db_path()).expect("raw");
+    connection
+        .execute(
+            "INSERT INTO users (id, display_name, avatar_id, role, passcode_hash,
+                                require_for_login, require_for_kiosk, must_set_password, created_at)
+             VALUES (?1, 'Recreated', 'cat', 'user', NULL, 0, 0, 0, ?2)",
+            rusqlite::params![user_id, "2026-12-02T00:00:00Z"],
+        )
+        .expect("recreate the profile row");
+    drop(connection);
+    supervisor.refresh().expect("refresh recreated profile");
+    let after = plan_route(&mut supervisor, Route::Chooser);
+    assert_eq!(after["cleanupPaths"], serde_json::json!([]));
+    assert_eq!(after["cleanupRequired"], serde_json::json!(false));
+    assert!(tree.exists());
+    drop(supervisor);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn invalid_cleanup_identifiers_are_acknowledged_without_escaping_the_profiles_root() {
+    let (mut supervisor, root) = temp_supervisor_with("cleanup-invalid", true);
+    seed_admin(&mut supervisor);
+    let profiles = supervisor.ctx.derived.profiles_root.clone();
+    let outside = profiles.parent().expect("parent").join("outside");
+    std::fs::write(&outside, b"keep").expect("outside sentinel");
+    let connection =
+        rusqlite::Connection::open(supervisor.ctx.derived.device_db_path()).expect("raw");
+    for id in [
+        "../outside",
+        "aaaaaaaa-aaaa-1aaa-8aaa-aaaaaaaaaaaa",
+        "/etc/passwd",
+    ] {
+        connection
+            .execute(
+                "INSERT INTO pending_profile_cleanups (profile_id, created_at) VALUES (?1, 'bad')",
+                rusqlite::params![id],
+            )
+            .expect("invalid cleanup row");
+    }
+    drop(connection);
+    let delivery = plan_route(&mut supervisor, Route::Chooser);
+    assert_eq!(delivery["cleanupPaths"], serde_json::json!([]));
+    assert_eq!(delivery["cleanupRequired"], serde_json::json!(true));
+    assert!(outside.exists());
+    supervisor
+        .session_cleanup_done()
+        .expect("acknowledge invalid rows");
+    assert!(pending_ids(&supervisor).is_empty());
+    assert!(outside.exists());
+    drop(supervisor);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn factory_reset_with_pending_profile_cleanups_wipes_through_the_marker() {
+    let (mut supervisor, root) = temp_supervisor_with("cleanup-factory", true);
+    seed_admin(&mut supervisor);
+    let (user_id, tree) = create_user_and_tree(&mut supervisor, "Pending");
+    queue_delete(&mut supervisor, &user_id);
+    assert_eq!(pending_ids(&supervisor).len(), 1);
+    let database = supervisor.ctx.derived.device_db_path();
+    let seeds = supervisor.ctx.derived.seed_defaults.clone();
+    crate::device::Device::reset_to_factory(
+        &database,
+        &seeds,
+        "2026-12-01T00:00:02Z",
+        Some("factory-reset"),
+    )
+    .expect("factory reset");
+    supervisor.refresh().expect("refresh factory view");
+    assert!(pending_ids(&supervisor).is_empty());
+    let next = supervisor.session_next().expect("marker delivery");
+    assert!(next["route"].is_null());
+    assert_eq!(next["cleanupRequired"], serde_json::json!(true));
+    let listed: Vec<String> = next["cleanupPaths"]
+        .as_array()
+        .expect("paths")
+        .iter()
+        .map(|value| value.as_str().expect("path").to_string())
+        .collect();
+    assert!(listed.contains(&tree.to_string_lossy().to_string()));
+    supervisor
+        .session_cleanup_done()
+        .expect("acknowledge factory cleanup");
+    assert!(!supervisor.pending_wipe_set().expect("marker"));
+    let onboarding = supervisor.session_next().expect("onboarding");
+    assert_eq!(
+        onboarding["route"],
+        serde_json::json!({"kind": "onboarding"})
+    );
+    drop(supervisor);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn session_turnover_clears_session_replay_ids_but_keeps_last_request_id() {
+    let (mut supervisor, root) = temp_supervisor_with("replay-turnover", true);
+    seed_admin(&mut supervisor);
+    let first = plan_route(&mut supervisor, Route::Chooser);
+    let nonce_a = first["sessionNonce"].as_str().expect("nonce").to_string();
+    let rpc_id = "11111111111111111111111111111111";
+    assert_eq!(
+        supervisor.request_history.accept(&nonce_a, rpc_id),
+        crate::rpc::RequestReplay::Fresh
+    );
+    assert_eq!(
+        supervisor.request_history.check(&nonce_a, rpc_id),
+        crate::rpc::RequestReplay::Duplicate
+    );
+    let durable = "22222222222222222222222222222222";
+    supervisor.request_history.mark_last_request_id(durable);
+    runner::RunnerHost::runner_disconnected(&mut supervisor);
+    assert_eq!(
+        supervisor.request_history.check(&nonce_a, rpc_id),
+        crate::rpc::RequestReplay::Fresh
+    );
+    assert_eq!(
+        supervisor.request_history.check(&nonce_a, durable),
+        crate::rpc::RequestReplay::Duplicate
+    );
+    let second = plan_route(&mut supervisor, Route::Chooser);
+    let nonce_b = second["sessionNonce"].as_str().expect("nonce").to_string();
+    assert_ne!(nonce_a, nonce_b);
+    assert_eq!(
+        supervisor.request_history.accept(&nonce_b, rpc_id),
+        crate::rpc::RequestReplay::Fresh
+    );
+    assert_eq!(
+        supervisor.request_history.accept(&nonce_b, durable),
+        crate::rpc::RequestReplay::Duplicate
+    );
+    assert_eq!(
+        supervisor.request_history.check(&nonce_a, rpc_id),
+        crate::rpc::RequestReplay::Fresh
+    );
+    drop(supervisor);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn startup_loads_durable_last_request_id_into_replay_history() {
+    let (mut supervisor, root) = temp_supervisor_with("replay-startup", true);
+    seed_admin(&mut supervisor);
+    let durable = "abcdefabcdefabcdefabcdefabcdefab";
+    protocol::write_state(
+        &supervisor.ctx.session_root,
+        "chooser",
+        None,
+        None,
+        None,
+        Some(durable),
+        &supervisor.boot_id,
+    )
+    .expect("write durable state");
+    drop(supervisor);
+    let mut reopened = supervisor_at(&root, "replay-startup");
+    assert_eq!(reopened.request_history.last_request_id(), Some(durable));
+    assert_eq!(
+        reopened.request_history.check("any-nonce", durable),
+        crate::rpc::RequestReplay::Duplicate
+    );
+    let next = plan_route(&mut reopened, Route::Chooser);
+    let nonce = next["sessionNonce"].as_str().expect("nonce");
+    assert_eq!(
+        reopened.request_history.accept(nonce, durable),
+        crate::rpc::RequestReplay::Duplicate
+    );
+    drop(reopened);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn accepted_switch_keeps_durable_last_request_id_rejected_after_restart() {
+    let (mut supervisor, root) = temp_supervisor_with("replay-switch-restart", true);
+    seed_admin(&mut supervisor);
+    let admin = admin_id(&supervisor);
+    let (user_id, _tree) = create_user_and_tree(&mut supervisor, "Target");
+    let nonce = live_child(&mut supervisor, Route::Profile(admin.clone()), 5401, true);
+    let request_id = "a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3";
+    let request = switch_request(&nonce, &admin, &user_id, request_id);
+    let exited = supervisor
+        .session_child_exited(exit_report(
+            5401,
+            protocol::SWITCH_EXIT,
+            Some(request),
+            true,
+            false,
+        ))
+        .expect("accepted switch");
+    assert_eq!(
+        exited["route"],
+        serde_json::json!({"kind": "profile", "profileId": user_id})
+    );
+    let state = protocol::read_state(&supervisor.ctx.session_root)
+        .expect("state")
+        .expect("switching state");
+    assert_eq!(state.last_request_id.as_deref(), Some(request_id));
+    drop(supervisor);
+
+    let mut reopened = supervisor_at(&root, "replay-switch-restart");
+    assert_eq!(reopened.request_history.last_request_id(), Some(request_id));
+    let target_nonce = live_child(&mut reopened, Route::Profile(user_id.clone()), 5402, true);
+    let replay = switch_request(&target_nonce, &user_id, &admin, request_id);
+    let refused = reopened
+        .session_child_exited(exit_report(
+            5402,
+            protocol::SWITCH_EXIT,
+            Some(replay),
+            true,
+            false,
+        ))
+        .expect("duplicate switch is refused as a rejected transition");
+    assert_eq!(refused["quit"], serde_json::json!(true));
+    assert_eq!(refused["exitCode"], serde_json::json!(70));
+    assert!(refused["route"].is_null());
+    drop(reopened);
     let _ = std::fs::remove_dir_all(&root);
 }

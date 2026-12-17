@@ -5,14 +5,13 @@ use crate::rpc::auth::{
 };
 use crate::rpc::dispatch::{
     device_settings_head_response, device_settings_response, dispatch, is_valid_device_path,
-    Dispatched, LiveContext,
+    Dispatched, LiveContext, RequestHistory, RequestReplay, MAX_SESSION_REQUEST_IDS,
 };
 use crate::rpc::wire::{
     unavailable_wifi_snapshot, DeviceSettingsAction, DeviceSettingsHeadResult,
     DeviceSettingsRevisionsResult, DeviceSettingsScopeResult, Op, RpcEvent, RpcPayload, RpcRequest,
     RpcResponse, Status, Topic, WifiAction,
 };
-use std::collections::HashSet;
 use std::path::Path;
 use std::path::PathBuf;
 
@@ -34,7 +33,7 @@ fn session_status(context: &LiveContext<'_>, live: &LiveAuthority) -> RpcRespons
         &request,
         &trust(1000),
         live,
-        &mut HashSet::new(),
+        &mut RequestHistory::new(),
         context,
     )
     .expect("dispatch")
@@ -684,7 +683,7 @@ fn dispatch_bluetooth_at(
         request,
         &trust(1000),
         live,
-        &mut HashSet::new(),
+        &mut RequestHistory::new(),
         &context,
     )
     .expect("dispatch returns a reply");
@@ -1076,7 +1075,7 @@ fn dispatch_wifi(request: &RpcRequest, control: &RecordingWifi) -> RpcResponse {
         request,
         &trust(1000),
         &chooser_live(4242),
-        &mut HashSet::new(),
+        &mut RequestHistory::new(),
         &context,
     )
     .expect("dispatch returns a reply");
@@ -1332,4 +1331,197 @@ fn the_wifi_event_golden_fixture_matches_the_wire_contract() {
         serde_json::to_value(&snapshot).expect("snapshot"),
     );
     assert_eq!(serde_json::to_value(&event).expect("event"), golden);
+}
+
+#[test]
+fn request_history_scopes_ids_to_the_live_nonce_and_keeps_durable_last() {
+    let mut history = RequestHistory::new();
+    history.begin_session("nonce-a");
+    assert_eq!(history.accept("nonce-a", "seen-a"), RequestReplay::Fresh);
+    assert_eq!(history.check("nonce-a", "seen-a"), RequestReplay::Duplicate);
+    assert_eq!(
+        history.accept("nonce-a", "seen-a"),
+        RequestReplay::Duplicate
+    );
+    history.mark_last_request_id("durable");
+    history.end_session();
+    assert_eq!(history.check("nonce-a", "seen-a"), RequestReplay::Fresh);
+    assert_eq!(
+        history.check("nonce-a", "durable"),
+        RequestReplay::Duplicate
+    );
+    history.begin_session("nonce-b");
+    assert_eq!(history.check("nonce-b", "seen-a"), RequestReplay::Fresh);
+    assert_eq!(
+        history.check("nonce-b", "durable"),
+        RequestReplay::Duplicate
+    );
+    assert_eq!(
+        history.accept("nonce-b", "durable"),
+        RequestReplay::Duplicate
+    );
+    assert_eq!(history.accept("nonce-b", "seen-a"), RequestReplay::Fresh);
+    assert_eq!(history.check("nonce-b", "seen-a"), RequestReplay::Duplicate);
+}
+
+#[test]
+fn request_history_caps_a_session_and_fails_closed_without_eviction() {
+    let mut history = RequestHistory::new();
+    let nonce = "cap-nonce";
+    let first = "00000000000000000000000000000001";
+    history.begin_session(nonce);
+    assert_eq!(history.accept(nonce, first), RequestReplay::Fresh);
+    for index in 2..=MAX_SESSION_REQUEST_IDS {
+        assert_eq!(
+            history.accept(nonce, &format!("{index:032x}")),
+            RequestReplay::Fresh
+        );
+    }
+    assert_eq!(history.request_ids.len(), MAX_SESSION_REQUEST_IDS);
+    assert_eq!(history.check(nonce, first), RequestReplay::Duplicate);
+    assert_eq!(history.accept(nonce, first), RequestReplay::Duplicate);
+    let overflow = format!("{:032x}", MAX_SESSION_REQUEST_IDS + 1);
+    assert_eq!(history.check(nonce, &overflow), RequestReplay::Full);
+    assert_eq!(history.accept(nonce, &overflow), RequestReplay::Full);
+    assert_eq!(history.request_ids.len(), MAX_SESSION_REQUEST_IDS);
+    assert_eq!(history.check(nonce, first), RequestReplay::Duplicate);
+
+    history.end_session();
+    assert!(history.request_ids.is_empty());
+    assert_eq!(
+        history.accept("next-nonce", &overflow),
+        RequestReplay::Fresh
+    );
+    assert_eq!(history.accept("next-nonce", first), RequestReplay::Fresh);
+}
+
+#[test]
+fn dispatch_refuses_duplicate_and_full_rpc_history_before_mutating() {
+    let (root, database) = device_settings_db("replay-rpc");
+    let mut history = RequestHistory::new();
+    history.begin_session(SUBSCRIBE_NONCE);
+    let live = live_with(DS_ADMIN, 4242);
+    let context = LiveContext {
+        device_db: &database,
+        session_root: database.parent().expect("session root"),
+        runtime_root: database.parent().expect("runtime root"),
+        profiles_root: Path::new("/nonexistent/profiles"),
+        backup_root: Path::new("/nonexistent/backups"),
+        seed_defaults: &[],
+        settings_policy: &[],
+        runner: &crate::system_ops::SystemRunner::new(),
+        now: DS_NOW,
+        bluetooth: &crate::bluetooth::NoBluetooth,
+        wifi: &crate::wifi::NoWifi,
+    };
+    let request = RpcRequest::new(
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
+        "update-profile",
+        Some(DS_ADMIN.to_string()),
+        Some(SUBSCRIBE_NONCE.to_string()),
+        RpcPayload {
+            display_name: Some("Renamed".to_string()),
+            avatar: Some("cat".to_string()),
+            ..RpcPayload::default()
+        },
+    );
+    let first = dispatch(
+        &cred(1000, 4242),
+        &request,
+        &trust(1000),
+        &live,
+        &mut history,
+        &context,
+    )
+    .expect("first dispatch");
+    match first {
+        Dispatched::Applied { response, .. } => assert_eq!(response.status, Status::Ok),
+        Dispatched::Reply { response, .. } => panic!("unexpected reply: {response:?}"),
+    }
+    let duplicate = dispatch(
+        &cred(1000, 4242),
+        &request,
+        &trust(1000),
+        &live,
+        &mut history,
+        &context,
+    )
+    .expect("duplicate dispatch");
+    match duplicate {
+        Dispatched::Reply { response, .. } => {
+            assert_eq!(response.status, Status::Refused);
+            assert_eq!(
+                response.error.as_deref(),
+                Some("rpc requestId was already consumed")
+            );
+        }
+        Dispatched::Applied { .. } => panic!("duplicate must not apply"),
+    }
+
+    for index in 1..MAX_SESSION_REQUEST_IDS {
+        assert_eq!(
+            history.accept(SUBSCRIBE_NONCE, &format!("{index:032x}")),
+            RequestReplay::Fresh
+        );
+    }
+    assert_eq!(history.request_ids.len(), MAX_SESSION_REQUEST_IDS);
+    let full = RpcRequest::new(
+        format!("{:032x}", MAX_SESSION_REQUEST_IDS),
+        "update-profile",
+        Some(DS_ADMIN.to_string()),
+        Some(SUBSCRIBE_NONCE.to_string()),
+        RpcPayload {
+            display_name: Some("Overflow".to_string()),
+            avatar: Some("cat".to_string()),
+            ..RpcPayload::default()
+        },
+    );
+    let refused = dispatch(
+        &cred(1000, 4242),
+        &full,
+        &trust(1000),
+        &live,
+        &mut history,
+        &context,
+    )
+    .expect("full dispatch");
+    match refused {
+        Dispatched::Reply { response, .. } => {
+            assert_eq!(response.status, Status::Refused);
+            assert_eq!(
+                response.error.as_deref(),
+                Some("session request history is full; restart the session to accept new requests")
+            );
+        }
+        Dispatched::Applied { .. } => panic!("a full history must fail closed"),
+    }
+    let duplicate_again = dispatch(
+        &cred(1000, 4242),
+        &request,
+        &trust(1000),
+        &live,
+        &mut history,
+        &context,
+    )
+    .expect("duplicate at cap");
+    match duplicate_again {
+        Dispatched::Reply { response, .. } => {
+            assert_eq!(
+                response.error.as_deref(),
+                Some("rpc requestId was already consumed")
+            );
+        }
+        Dispatched::Applied { .. } => panic!("duplicate at cap must not apply"),
+    }
+    assert_eq!(history.request_ids.len(), MAX_SESSION_REQUEST_IDS);
+    let device = crate::device::Device::open(&database).expect("open");
+    assert_eq!(
+        device
+            .user_by_id(DS_ADMIN)
+            .expect("read")
+            .expect("admin")
+            .display_name,
+        "Renamed"
+    );
+    let _ = std::fs::remove_dir_all(&root);
 }

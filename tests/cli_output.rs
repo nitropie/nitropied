@@ -9,7 +9,6 @@ use nitropied::sys;
 use nitropied::system_ops::SystemRunner;
 use nitropied::wifi::{WifiCommand, WifiControl, WifiSnapshot};
 use serde_json::{json, Value};
-use std::collections::HashSet;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -256,7 +255,7 @@ struct BluetoothDaemon {
     requests: Vec<Recorded>,
     live: LiveAuthority,
     dispatch: bool,
-    seen: HashSet<String>,
+    seen: rpc::RequestHistory,
     bluetooth: CannedBluetooth,
 }
 
@@ -274,7 +273,7 @@ impl BluetoothDaemon {
             requests: Vec::new(),
             live: LiveAuthority::default(),
             dispatch: false,
-            seen: HashSet::new(),
+            seen: rpc::RequestHistory::new(),
         }
     }
 
@@ -726,7 +725,7 @@ struct WifiDaemon {
     requests: Vec<RecordedWifi>,
     live: LiveAuthority,
     dispatch: bool,
-    seen: HashSet<String>,
+    seen: rpc::RequestHistory,
     wifi: CannedWifi,
     bluetooth: CannedBluetooth,
     refuse: Option<String>,
@@ -750,7 +749,7 @@ impl WifiDaemon {
             requests: Vec::new(),
             live: LiveAuthority::default(),
             dispatch: false,
-            seen: HashSet::new(),
+            seen: rpc::RequestHistory::new(),
             refuse: None,
         }
     }

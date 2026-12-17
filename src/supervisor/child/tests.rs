@@ -1,5 +1,6 @@
 use super::super::tests::{entry, switch_request, NONCE};
 use super::*;
+use std::collections::HashSet;
 
 fn test_context() -> Context {
     let config = serde_json::json!({
@@ -81,10 +82,10 @@ fn child_ready_event_keeps_the_legacy_mode_profile_and_pid_fields() {
 #[test]
 fn parse_live_request_accepts_the_matching_switch_and_refuses_mismatches() {
     let profiles = vec![entry(ID_A), entry(ID_B)];
-    let seen = HashSet::new();
+    let history = crate::rpc::RequestHistory::new();
     let raw = switch_request(NONCE, ID_A, ID_B, "0123456789abcdef0123456789abcdef");
     assert!(matches!(
-        parse_live_request(&raw, "profile", Some(ID_A), NONCE, &profiles, &seen),
+        parse_live_request(&raw, "profile", Some(ID_A), NONCE, &profiles, &history),
         Ok(LiveRequest::Switch(_))
     ));
     assert!(parse_live_request(
@@ -93,22 +94,27 @@ fn parse_live_request_accepts_the_matching_switch_and_refuses_mismatches() {
         Some(ID_A),
         "00000000000000000000000000000000",
         &profiles,
-        &seen
+        &history
     )
     .is_err());
-    assert!(parse_live_request(&raw, "profile", Some(ID_B), NONCE, &profiles, &seen).is_err());
+    assert!(parse_live_request(&raw, "profile", Some(ID_B), NONCE, &profiles, &history).is_err());
     let unknown = switch_request(NONCE, ID_A, ID_C, "1123456789abcdef0123456789abcdef");
-    assert!(parse_live_request(&unknown, "profile", Some(ID_A), NONCE, &profiles, &seen).is_err());
-    let mut consumed = HashSet::new();
-    consumed.insert("0123456789abcdef0123456789abcdef".to_string());
+    assert!(
+        parse_live_request(&unknown, "profile", Some(ID_A), NONCE, &profiles, &history).is_err()
+    );
+    let mut consumed = crate::rpc::RequestHistory::new();
+    assert_eq!(
+        consumed.accept(NONCE, "0123456789abcdef0123456789abcdef"),
+        crate::rpc::RequestReplay::Fresh
+    );
     assert!(parse_live_request(&raw, "profile", Some(ID_A), NONCE, &profiles, &consumed).is_err());
 }
 
 #[test]
 fn exit_transition_pins_ready_quit_crash_and_switch_outcomes() {
     let profiles = vec![entry(ID_A), entry(ID_B)];
-    let seen = HashSet::new();
-    let no_request = decide_exit(CHOOSER_ID, None, NONCE, true, 0, None, &profiles, &seen);
+    let history = crate::rpc::RequestHistory::new();
+    let no_request = decide_exit(CHOOSER_ID, None, NONCE, true, 0, None, &profiles, &history);
     assert!(matches!(no_request.outcome, Outcome::Quit));
 
     let crashed = decide_exit(
@@ -119,7 +125,7 @@ fn exit_transition_pins_ready_quit_crash_and_switch_outcomes() {
         7,
         None,
         &profiles,
-        &seen,
+        &history,
     );
     assert!(matches!(crashed.outcome, Outcome::Exit(7)));
     assert_eq!(crashed.crashed, Some(7));
@@ -132,7 +138,7 @@ fn exit_transition_pins_ready_quit_crash_and_switch_outcomes() {
         70,
         None,
         &profiles,
-        &seen,
+        &history,
     );
     assert!(matches!(status_70.outcome, Outcome::Exit(70)));
     assert_eq!(status_70.crashed, Some(70));
@@ -145,7 +151,7 @@ fn exit_transition_pins_ready_quit_crash_and_switch_outcomes() {
         0,
         None,
         &profiles,
-        &seen,
+        &history,
     );
     assert!(matches!(before_ready.outcome, Outcome::StartupFailure(_)));
 
@@ -157,7 +163,7 @@ fn exit_transition_pins_ready_quit_crash_and_switch_outcomes() {
         protocol::SWITCH_EXIT,
         None,
         &profiles,
-        &seen,
+        &history,
     );
     assert!(matches!(missing.outcome, Outcome::Exit(70)));
     assert!(missing
@@ -175,7 +181,7 @@ fn exit_transition_pins_ready_quit_crash_and_switch_outcomes() {
         protocol::SWITCH_EXIT,
         Some(&raw),
         &profiles,
-        &seen,
+        &history,
     );
     assert!(matches!(accepted.outcome, Outcome::Switch(_)));
     assert!(!accepted.clear_request);
@@ -188,7 +194,7 @@ fn exit_transition_pins_ready_quit_crash_and_switch_outcomes() {
         1,
         Some(&raw),
         &profiles,
-        &seen,
+        &history,
     );
     assert!(matches!(stray.outcome, Outcome::Exit(1)));
     assert!(stray.clear_request);
@@ -706,4 +712,48 @@ fn guest_passcode_env_is_live_and_fails_closed() {
     std::fs::write(&path, b"not a database").unwrap();
     assert!(guest_passcode_env(&path).is_err());
     let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn parse_live_request_rejects_full_history_and_stale_nonce_switch_requests() {
+    let profiles = vec![entry(ID_A), entry(ID_B)];
+    let raw = switch_request(NONCE, ID_A, ID_B, "00000000000000000000000000000001");
+    let mut history = crate::rpc::RequestHistory::new();
+    history.begin_session(NONCE);
+    for index in 1..=crate::rpc::MAX_SESSION_REQUEST_IDS {
+        assert_eq!(
+            history.accept(NONCE, &format!("{index:032x}")),
+            crate::rpc::RequestReplay::Fresh
+        );
+    }
+    let duplicate = parse_live_request(&raw, "profile", Some(ID_A), NONCE, &profiles, &history);
+    match duplicate {
+        Err(error) => assert_eq!(error.0, "switch request requestId was already consumed"),
+        Ok(_) => panic!("duplicate switch request was accepted"),
+    }
+    let fresh_id = "ffffffffffffffffffffffffffffffff";
+    let overflow = switch_request(NONCE, ID_A, ID_B, fresh_id);
+    let full = parse_live_request(&overflow, "profile", Some(ID_A), NONCE, &profiles, &history);
+    match full {
+        Err(error) => assert_eq!(
+            error.0,
+            "session request history is full; restart the session to accept new requests"
+        ),
+        Ok(_) => panic!("full history accepted a new switch request"),
+    }
+    assert_eq!(
+        history.check(NONCE, fresh_id),
+        crate::rpc::RequestReplay::Full
+    );
+
+    let stale_nonce = "00000000000000000000000000000000";
+    let stale = switch_request(stale_nonce, ID_A, ID_B, fresh_id);
+    let stale_error = parse_live_request(&stale, "profile", Some(ID_A), NONCE, &profiles, &history);
+    match stale_error {
+        Err(error) => assert_eq!(
+            error.0,
+            "switch request nonce does not match the live child"
+        ),
+        Ok(_) => panic!("stale nonce switch request was accepted"),
+    }
 }

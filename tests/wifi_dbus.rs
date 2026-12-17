@@ -9,7 +9,7 @@ use nitropied::wifi::{
     clear_all_networks_at, Ipv4Resolver, SnapshotSink, WifiCommand, WifiControl, WifiHandle,
     WifiSnapshot, WifiWorker, MAX_COMMANDS,
 };
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
@@ -1790,7 +1790,7 @@ struct Session {
     server: RpcServer,
     db: PathBuf,
     live: LiveAuthority,
-    seen: HashSet<String>,
+    history: rpc::RequestHistory,
     root: PathBuf,
     last_snapshot: Option<WifiSnapshot>,
     served: usize,
@@ -1887,7 +1887,7 @@ impl Session {
                 source: Some(nitropied::protocol::CHOOSER_SOURCE.to_string()),
                 nonce: Some(NONCE.to_string()),
             },
-            seen: HashSet::new(),
+            history: rpc::RequestHistory::new(),
             root,
             last_snapshot: None,
             served: 0,
@@ -1925,7 +1925,7 @@ impl Session {
             handle,
             db,
             live,
-            seen,
+            history,
             latest,
             bluetooth_latest,
             wake_rx,
@@ -1953,7 +1953,7 @@ impl Session {
                 handle,
                 db,
                 live,
-                seen,
+                history,
                 latest,
                 bluetooth_latest,
             )
@@ -2205,7 +2205,7 @@ fn handle_request(
     handle: &Arc<WifiHandle>,
     device_db: &Path,
     live: &LiveAuthority,
-    seen: &mut HashSet<String>,
+    history: &mut rpc::RequestHistory,
     latest: &Arc<RwLock<serde_json::Value>>,
     bluetooth_latest: &Arc<RwLock<serde_json::Value>>,
 ) -> Handled {
@@ -2259,7 +2259,7 @@ fn handle_request(
         bluetooth: &NoBluetoothControl,
         wifi: handle.as_ref(),
     };
-    match rpc::dispatch(&effective, request, &trust, live, seen, &context) {
+    match rpc::dispatch(&effective, request, &trust, live, history, &context) {
         Ok(Dispatched::Reply { response, .. }) | Ok(Dispatched::Applied { response, .. }) => {
             Handled::Reply(response)
         }

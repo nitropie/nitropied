@@ -1,6 +1,6 @@
 use super::*;
 use crate::device::tests::raw;
-use crate::device::tests::{scratch, seed, NOW};
+use crate::device::tests::{passcode_users, scratch, seed, ADMIN_ID, NOW, USER_ID};
 use crate::domain::SCOPE_DEFAULTS;
 
 fn reset_temp_files(root: &Path) -> Vec<PathBuf> {
@@ -413,4 +413,53 @@ fn checkpointed_wal_data_survives_faults_around_unlink_and_rename() {
         }
         let _ = std::fs::remove_dir_all(&base);
     }
+}
+
+#[test]
+fn factory_reset_discards_pending_profile_cleanups_and_keeps_the_marker() {
+    let root = scratch("reset-pending-cleanups");
+    let path = Device::path_for(&root);
+    Device::create(
+        &path,
+        &[seed("Theme", "string", "old")],
+        &passcode_users(),
+        NOW,
+    )
+    .expect("old database");
+    let mut device = Device::open(&path).expect("open old");
+    device
+        .delete_user(ADMIN_ID, USER_ID, "2026-12-01T00:00:01Z")
+        .expect("queue the profile cleanup");
+    assert_eq!(device.pending_profile_cleanups().expect("cleanup").len(), 1);
+    drop(device);
+
+    Device::reset_to_factory(
+        &path,
+        &[seed("Theme", "string", "factory")],
+        NOW,
+        Some("factory-reset"),
+    )
+    .expect("factory reset");
+
+    let fresh = Device::open(&path).expect("open fresh");
+    assert_eq!(
+        fresh.pending_profile_cleanups().expect("cleanups dropped"),
+        Vec::new()
+    );
+    assert_eq!(fresh.user_count().expect("users"), 0);
+    assert_eq!(
+        fresh.pending_wipe().expect("marker"),
+        Some("factory-reset".to_string())
+    );
+    assert_eq!(
+        fresh.settings(SCOPE_DEFAULTS).expect("defaults")[0].value_text,
+        "factory"
+    );
+    drop(fresh);
+    let connection = raw(&path);
+    let version: i64 = connection
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .expect("version");
+    assert_eq!(version, crate::device::SCHEMA_VERSION);
+    let _ = std::fs::remove_dir_all(&root);
 }

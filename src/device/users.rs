@@ -603,6 +603,7 @@ impl Device {
                 params![id, display_name, avatar_id, hash, now],
             )
             .map_err(|err| Refusal(format!("the device database refused the admin: {err}")))?;
+        super::cleanups::delete_pending_cleanups_for_profile(&transaction, &id)?;
         let committed = read_user(&transaction, &id)?
             .ok_or_else(|| Refusal("the new admin was not committed".to_string()))?;
         if !committed.is_admin()
@@ -674,6 +675,7 @@ impl Device {
                 params![id, display_name, avatar_id, hash, now],
             )
             .map_err(|err| Refusal(format!("the device database refused the profile: {err}")))?;
+        super::cleanups::delete_pending_cleanups_for_profile(&transaction, &id)?;
         let committed = read_user(&transaction, &id)?
             .ok_or_else(|| Refusal("the new profile was not committed".to_string()))?;
         if committed.is_admin()
@@ -694,21 +696,21 @@ impl Device {
 
     /// Deletes a user. A user may delete themself; an admin may delete anyone;
     /// the last admin is never deletable.
-    pub fn delete_user(&mut self, actor_id: &str, target_id: &str) -> Result<(), Refusal> {
+    pub fn delete_user(&mut self, actor: &str, target: &str, at: &str) -> Result<(), Refusal> {
         let transaction = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|err| Refusal(format!("cannot begin the deletion: {err}")))?;
-        let actor = read_user(&transaction, actor_id)?
-            .ok_or_else(|| Refusal(format!("no profile matches {actor_id:?}")))?;
-        let target = read_user(&transaction, target_id)?
-            .ok_or_else(|| Refusal(format!("no profile matches {target_id:?}")))?;
-        if actor.id != target.id && !actor.is_admin() {
+        let actor_row = read_user(&transaction, actor)?
+            .ok_or_else(|| Refusal(format!("no profile matches {actor:?}")))?;
+        let target_row = read_user(&transaction, target)?
+            .ok_or_else(|| Refusal(format!("no profile matches {target:?}")))?;
+        if actor_row.id != target_row.id && !actor_row.is_admin() {
             return Err(Refusal(
                 "a user may only delete their own profile".to_string(),
             ));
         }
-        if target.is_admin() {
+        if target_row.is_admin() {
             let admins: i64 = transaction
                 .query_row(ADMIN_COUNT_SQL, params![ROLE_ADMIN], read_i64)
                 .map_err(|err| Refusal(format!("cannot count admins: {err}")))?;
@@ -719,18 +721,19 @@ impl Device {
             }
         }
         let deleted = transaction
-            .execute(DELETE_USER_SQL, params![target_id])
+            .execute(DELETE_USER_SQL, params![target])
             .map_err(|err| Refusal(format!("cannot delete the profile: {err}")))?;
         if deleted != 1 {
             return Err(Refusal(format!(
                 "the deletion changed {deleted} rows; expected 1"
             )));
         }
-        if read_user(&transaction, target_id)?.is_some() {
+        if read_user(&transaction, target)?.is_some() {
             return Err(Refusal(
                 "the deleted profile is still present in the transaction".to_string(),
             ));
         }
+        super::cleanups::insert_pending_cleanup(&transaction, target, at)?;
         transaction
             .commit()
             .map_err(|err| Refusal(format!("cannot commit the deletion: {err}")))?;

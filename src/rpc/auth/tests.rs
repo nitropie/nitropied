@@ -6,7 +6,6 @@ use crate::rpc::auth::{
 };
 use crate::rpc::dispatch::{dispatch, Dispatched, LiveContext};
 use crate::rpc::wire::{Op, RpcPayload, RpcRequest, Status, Topic};
-use std::collections::HashSet;
 use std::path::Path;
 
 use crate::rpc::tests::{
@@ -302,7 +301,7 @@ fn chooser_and_onboarding_may_subscribe_but_not_mutate() {
             err.0
         );
 
-        let mut seen = HashSet::new();
+        let mut history = crate::rpc::RequestHistory::new();
         let context = LiveContext {
             device_db: database,
             session_root: Path::new("/nonexistent/session"),
@@ -321,7 +320,7 @@ fn chooser_and_onboarding_may_subscribe_but_not_mutate() {
             &mutation,
             &trust(1000),
             &live,
-            &mut seen,
+            &mut history,
             &context,
         )
         .expect("dispatch answers with a refusal, not a fatal error");

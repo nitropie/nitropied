@@ -614,7 +614,14 @@ impl Supervisor {
             bluetooth: self.bluetooth.as_ref(),
             wifi: self.wifi.as_ref(),
         };
-        match rpc::dispatch(cred, request, &self.trust, live, &mut self.seen, &context)? {
+        match rpc::dispatch(
+            cred,
+            request,
+            &self.trust,
+            live,
+            &mut self.request_history,
+            &context,
+        )? {
             rpc::Dispatched::Reply { response, refresh } => {
                 if refresh {
                     log_event(

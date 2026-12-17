@@ -129,8 +129,7 @@ impl Supervisor {
             lock,
             boot_id: String::new(),
             last,
-            seen: HashSet::new(),
-            last_request_id: None,
+            request_history: rpc::RequestHistory::new(),
             pending_signal: None,
             wake_r: -1,
             wake_w: -1,
@@ -168,7 +167,9 @@ impl Supervisor {
             protocol::remove_request(&supervisor.ctx.derived.runtime_root);
         }
         let state = protocol::read_state(&supervisor.ctx.session_root)?;
-        supervisor.last_request_id = state.as_ref().and_then(|s| s.last_request_id.clone());
+        supervisor
+            .request_history
+            .adopt_last_request_id(state.as_ref().and_then(|s| s.last_request_id.clone()));
         // Any notice present at startup belongs to a previous run and must not
         // be shown to a child again. Recovery notices are written later.
         match std::fs::remove_file(supervisor.ctx.session_root.join(layout::NOTICE_FILE)) {

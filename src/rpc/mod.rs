@@ -19,7 +19,11 @@ pub use auth::{
     read_own_cgroup, requested_topics, LiveAuthority, PeerCred, SessionTrust,
 };
 pub use client::call;
-pub use dispatch::{dispatch, is_valid_device_path, Dispatched, LiveContext};
+pub(crate) use dispatch::RequestReplay;
+pub use dispatch::{
+    dispatch, is_valid_device_path, Dispatched, LiveContext, RequestHistory,
+    MAX_SESSION_REQUEST_IDS,
+};
 pub(crate) use frame::{FrameRead, FrameReader};
 pub use server::{RpcServer, Slots};
 pub use wire::{
