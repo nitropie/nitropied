@@ -14,7 +14,7 @@ name = "nitropiectl"
 path = "src/bin/nitropiectl.rs"
 
 [dependencies]
-base64 = { version = "0.22", default-features = false, features = ["alloc"] }
+base64 = { version = "0.23", default-features = false, features = ["alloc"] }
 libc = "0.2"
 pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
 roxmltree = "0.21.2"
