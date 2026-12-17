@@ -12,6 +12,7 @@ pub mod bluetooth;
 pub mod cgroup;
 #[cfg(feature = "check-fixtures")]
 pub mod check_fixtures;
+pub(crate) mod cleanup;
 pub mod config;
 pub mod ctl;
 pub mod device;

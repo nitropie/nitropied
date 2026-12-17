@@ -232,7 +232,7 @@ impl BluetoothControl for CannedBluetooth {
         Ok(())
     }
 
-    fn clear_all_devices(&self, _timeout: Duration) -> Result<(), String> {
+    fn clear_all_devices(&self, _deadline: std::time::Instant) -> Result<(), String> {
         Ok(())
     }
 }
@@ -339,7 +339,7 @@ impl BluetoothDaemon {
                     backup_root: Path::new("/tmp"),
                     seed_defaults: &[],
                     settings_policy: &[],
-                    runner: &SystemRunner,
+                    runner: &SystemRunner::new(),
                     now: "2026-12-09T00:00:00Z",
                     bluetooth: control,
                     wifi: &nitropied::wifi::NoWifi,
@@ -692,7 +692,7 @@ impl WifiControl for CannedWifi {
         Ok(())
     }
 
-    fn clear_all_networks(&self, _timeout: Duration) -> Result<(), String> {
+    fn clear_all_networks(&self, _deadline: std::time::Instant) -> Result<(), String> {
         Ok(())
     }
 }
@@ -833,7 +833,7 @@ impl WifiDaemon {
                     backup_root: Path::new("/tmp"),
                     seed_defaults: &[],
                     settings_policy: &[],
-                    runner: &SystemRunner,
+                    runner: &SystemRunner::new(),
                     now: "2026-12-09T00:00:00Z",
                     bluetooth: bluetooth_control,
                     wifi: wifi_control,

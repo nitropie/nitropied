@@ -5,6 +5,8 @@
 //! daemon replaces keeps the same classification, ordering and error text. The
 //! async BlueZ worker that feeds it lives in a later slice.
 
+mod bus;
+mod cleanup;
 pub mod state;
 pub mod worker;
 
@@ -23,15 +25,16 @@ impl worker::BluetoothControl for NoBluetooth {
         Err("the Bluetooth service is unavailable".to_string())
     }
 
-    fn clear_all_devices(&self, _timeout: std::time::Duration) -> Result<(), String> {
+    fn clear_all_devices(&self, _deadline: std::time::Instant) -> Result<(), String> {
         Ok(())
     }
 }
 
+pub use cleanup::clear_all_devices_at;
 pub use worker::{
     agent_device_allowed, agent_rejected, begin_operation, cleanup_child_hardware,
-    clear_all_devices_at, finish_operation, BluetoothCommand, BluetoothControl, BluetoothHandle,
-    BluetoothWorker, SnapshotSink, MAX_COMMANDS,
+    finish_operation, BluetoothCommand, BluetoothControl, BluetoothHandle, BluetoothWorker,
+    SnapshotSink, MAX_COMMANDS,
 };
 
 pub use state::{

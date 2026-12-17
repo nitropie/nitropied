@@ -12,6 +12,8 @@
 //! `deps/es-de/es-core/src/wifi/WifiManagerWpaSupplicant.cpp`. This module turns
 //! zbus messages into its events and executes the effects it returns.
 
+use super::bus::connect_bus;
+use super::cleanup::clear_all_networks_until;
 use crate::sys::log_event;
 use crate::wifi::core::{
     Call, Core, CoreEvent, Effect, PskValue, ReplyValue, SignalEvent, Token, WifiProperties,
@@ -27,7 +29,7 @@ use std::os::unix::io::AsRawFd;
 use std::pin::Pin;
 use std::sync::{Arc, RwLock};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use zbus::zvariant;
 
@@ -48,14 +50,6 @@ const RFKILL_EVENT_SIZE: usize = 8;
 #[derive(Clone, Default)]
 pub struct Secret(Vec<u8>);
 
-#[allow(unsafe_code)]
-pub(crate) fn zeroize_volatile(bytes: &mut [u8]) {
-    for byte in bytes.iter_mut() {
-        unsafe { std::ptr::write_volatile(byte, 0) };
-    }
-    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
-}
-
 impl Secret {
     pub fn new(value: impl Into<String>) -> Self {
         Self(value.into().into_bytes())
@@ -72,7 +66,7 @@ impl Secret {
 
 impl Drop for Secret {
     fn drop(&mut self) {
-        zeroize_volatile(&mut self.0);
+        crate::sys::zeroize_volatile(&mut self.0);
     }
 }
 
@@ -142,8 +136,9 @@ pub trait WifiControl: Send + Sync {
     /// Enqueues a command. A full queue or a stopped worker is an error, never a
     /// block.
     fn try_command(&self, command: WifiCommand) -> Result<(), String>;
-    /// Removes every saved network. A missing service is an empty set.
-    fn clear_all_networks(&self, timeout: Duration) -> Result<(), String>;
+    /// Removes every saved network before `deadline`. A missing service is an
+    /// empty set.
+    fn clear_all_networks(&self, deadline: Instant) -> Result<(), String>;
 }
 
 /// Resolves the IPv4 address of an interface. The worker polls it after a
@@ -228,8 +223,8 @@ impl WifiControl for WifiHandle {
         }
     }
 
-    fn clear_all_networks(&self, timeout: Duration) -> Result<(), String> {
-        clear_all_networks_at(None, timeout)
+    fn clear_all_networks(&self, deadline: Instant) -> Result<(), String> {
+        clear_all_networks_until(None, deadline)
     }
 }
 
@@ -312,7 +307,7 @@ impl WifiControl for NoWifi {
         Err("the Wi-Fi service is unavailable".to_string())
     }
 
-    fn clear_all_networks(&self, _timeout: Duration) -> Result<(), String> {
+    fn clear_all_networks(&self, _deadline: Instant) -> Result<(), String> {
         Ok(())
     }
 }
@@ -505,19 +500,6 @@ fn drain_rfkill(file: &std::fs::File) -> std::io::Result<RfkillDrain> {
         break;
     }
     Ok(drain)
-}
-
-async fn connect_bus(bus_address: Option<&str>) -> Result<zbus::Connection, String> {
-    match bus_address {
-        Some(address) => zbus::connection::Builder::address(address)
-            .map_err(|error| error.to_string())?
-            .build()
-            .await
-            .map_err(|error| error.to_string()),
-        None => zbus::Connection::system()
-            .await
-            .map_err(|error| error.to_string()),
-    }
 }
 
 async fn proxy(
@@ -1171,127 +1153,6 @@ async fn run_worker<S: SnapshotSink>(
     }
 }
 
-/// The factory-reset wipe. It queries the interface list on the system bus (or
-/// the explicit address used by tests) and runs `RemoveAllNetworks` and
-/// `SaveConfig` for every interface. A missing `fi.w1.wpa_supplicant1` is an
-/// empty set; any other bus error is returned so the reset fails closed before
-/// touching profile data.
-pub fn clear_all_networks_at(bus_address: Option<&str>, timeout: Duration) -> Result<(), String> {
-    let address = bus_address.map(|address| address.to_string());
-    let (sender, receiver) = std::sync::mpsc::channel::<Result<(), String>>();
-    let worker = std::thread::Builder::new()
-        .name("wifi-clear".to_string())
-        .spawn(move || {
-            let runtime = match tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-            {
-                Ok(runtime) => runtime,
-                Err(error) => {
-                    let _ = sender.send(Err(error.to_string()));
-                    return;
-                }
-            };
-            let result = runtime.block_on(clear_all_networks_async(address.as_deref(), timeout));
-            let _ = sender.send(result);
-        });
-    let Ok(worker) = worker else {
-        return Err("cannot start the Wi-Fi cleanup".to_string());
-    };
-    let result = match receiver.recv_timeout(timeout) {
-        Ok(result) => result,
-        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-            Err("the Wi-Fi service did not answer within the cleanup timeout".to_string())
-        }
-        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-            Err("the Wi-Fi cleanup failed".to_string())
-        }
-    };
-    if result.is_err() {
-        drop(worker);
-        return result;
-    }
-    let _ = worker.join();
-    result
-}
-
-async fn clear_all_networks_async(
-    bus_address: Option<&str>,
-    timeout: Duration,
-) -> Result<(), String> {
-    let connection = match tokio::time::timeout(timeout, connect_bus(bus_address)).await {
-        Ok(Ok(connection)) => connection,
-        Ok(Err(error)) if is_missing_service(&error) => return Ok(()),
-        Ok(Err(error)) => return Err(error),
-        Err(_) => return Err("the Wi-Fi service did not answer".to_string()),
-    };
-    let properties = match tokio::time::timeout(
-        timeout,
-        zbus::fdo::PropertiesProxy::builder(&connection)
-            .destination(SERVICE)
-            .map_err(|error| error.to_string())?
-            .path(SERVICE_PATH)
-            .map_err(|error| error.to_string())?
-            .build(),
-    )
-    .await
-    {
-        Ok(Ok(properties)) => properties,
-        Ok(Err(error)) if is_missing_service(&error.to_string()) => return Ok(()),
-        Ok(Err(error)) => return Err(error.to_string()),
-        Err(_) => return Err("the Wi-Fi service did not answer".to_string()),
-    };
-    let interface = match zbus::names::InterfaceName::try_from(SERVICE_INTERFACE) {
-        Ok(interface) => interface,
-        Err(error) => return Err(error.to_string()),
-    };
-    let value = match tokio::time::timeout(timeout, properties.get(interface, "Interfaces")).await {
-        Ok(Ok(value)) => value,
-        Ok(Err(error)) if is_missing_service(&error.to_string()) => return Ok(()),
-        Ok(Err(error)) => return Err(error.to_string()),
-        Err(_) => return Err("the Wi-Fi service did not answer".to_string()),
-    };
-    let paths = match Vec::<zvariant::OwnedObjectPath>::try_from(value) {
-        Ok(paths) => paths,
-        Err(error) => {
-            return Err(format!(
-                "the wpa_supplicant interfaces are not object paths: {error}"
-            ))
-        }
-    };
-    for path in paths {
-        let proxy = match tokio::time::timeout(
-            timeout,
-            zbus::Proxy::new(&connection, SERVICE, path.as_str(), INTERFACE_INTERFACE),
-        )
-        .await
-        {
-            Ok(Ok(proxy)) => proxy,
-            Ok(Err(error)) if is_missing_service(&error.to_string()) => return Ok(()),
-            Ok(Err(error)) => return Err(error.to_string()),
-            Err(_) => return Err("the Wi-Fi service did not answer".to_string()),
-        };
-        for method in ["RemoveAllNetworks", "SaveConfig"] {
-            match tokio::time::timeout(timeout, proxy.call_method(method, &())).await {
-                Ok(Ok(_)) => {}
-                Ok(Err(error)) if is_missing_service(&error.to_string()) => return Ok(()),
-                Ok(Err(error)) => return Err(error.to_string()),
-                Err(_) => return Err("the Wi-Fi service did not answer".to_string()),
-            }
-        }
-    }
-    Ok(())
-}
-
-fn is_missing_service(message: &str) -> bool {
-    message.contains("ServiceUnknown")
-        || message.contains("was not provided by any .service files")
-        || message.contains("not activatable")
-        || (message.contains("The name")
-            && message.contains(SERVICE)
-            && message.contains("was not provided"))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1328,30 +1189,6 @@ mod tests {
     }
 
     #[test]
-    fn a_missing_wpa_supplicant_service_is_an_empty_set() {
-        for message in [
-            "org.freedesktop.DBus.Error.ServiceUnknown",
-            "The name fi.w1.wpa_supplicant1 was not provided by any .service files",
-            "not activatable",
-        ] {
-            assert!(is_missing_service(message), "{message}");
-        }
-        assert!(!is_missing_service(
-            "org.freedesktop.DBus.Error.AccessDenied"
-        ));
-    }
-
-    #[test]
-    fn a_bad_bus_address_fails_the_wipe_closed() {
-        let error = clear_all_networks_at(
-            Some("unix:path=/nonexistent/nitropie-wifi-bus"),
-            Duration::from_millis(100),
-        )
-        .expect_err("an unreachable bus must fail closed");
-        assert!(!error.is_empty());
-    }
-
-    #[test]
     fn the_secret_is_redacted_and_round_trips() {
         let secret = Secret::new("hunter2hunter2");
         let rendered = format!("{secret:?}");
@@ -1363,16 +1200,6 @@ mod tests {
         assert_eq!(json, "\"hunter2hunter2\"");
         let parsed: Secret = serde_json::from_str(&json).expect("deserialize");
         assert_eq!(parsed.as_bytes(), b"hunter2hunter2");
-    }
-
-    #[test]
-    fn secret_buffers_are_zeroed_volatilely() {
-        let mut bytes = b"correct horse battery".to_vec();
-        zeroize_volatile(&mut bytes);
-        assert!(
-            bytes.iter().all(|byte| *byte == 0),
-            "every byte must be overwritten"
-        );
     }
 
     #[test]

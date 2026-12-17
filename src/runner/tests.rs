@@ -363,7 +363,9 @@ impl SocketFixture {
     }
 
     fn connect(&self) -> i32 {
-        sys::connect_unix(self.server.path()).expect("connect")
+        let fd = sys::connect_unix(self.server.path()).expect("connect");
+        sys::set_nonblocking(fd, true).expect("non-blocking runner client");
+        fd
     }
 
     fn pump(&mut self) {
@@ -2451,4 +2453,154 @@ fn main_pid_panic_fails_closed_without_spinning() {
     assert!(!completion_ready(&mut fixture));
     sys::close(fd);
     sys::close(retry);
+}
+
+fn pump_until_ready(
+    fixture: &mut SocketFixture,
+    what: &str,
+    mut ready: impl FnMut(&SocketFixture) -> bool,
+) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        fixture.pump();
+        if ready(fixture) {
+            return;
+        }
+    }
+    panic!("timed out waiting for {what}");
+}
+
+#[test]
+fn runner_pipelined_and_fragmented_frames_are_served_in_order() {
+    let mut fixture = SocketFixture::new(
+        vec![cred(SESSION_UID, MAIN_PID)],
+        vec![Ok(MAIN_PID); 8],
+        happy_proc(MAIN_PID),
+    );
+    let fd = fixture.connect();
+    send(
+        fd,
+        &request("session-register", "0123456789abcdef0123456789abcdef"),
+    );
+    pump_until_ready(&mut fixture, "the registered runner", |fixture| {
+        fixture.server.registered()
+    });
+    assert_eq!(receive(fd)["status"], "ok");
+    assert!(fixture.server.registered());
+
+    let first = rpc::encode_frame(
+        &serde_json::to_vec(&request("session-next", "1123456789abcdef0123456789abcdef"))
+            .expect("first body"),
+    );
+    let second = rpc::encode_frame(
+        &serde_json::to_vec(&request("session-next", "2123456789abcdef0123456789abcdef"))
+            .expect("second body"),
+    );
+    let mut pipelined = first;
+    pipelined.extend_from_slice(&second);
+    rpc::write_all_deadline(fd, &pipelined, Instant::now() + Duration::from_secs(1))
+        .expect("pipelined write");
+    pump_until_ready(&mut fixture, "the first pipelined reply", |fixture| {
+        fixture.host.next_calls == 1
+    });
+    let first_reply = receive(fd);
+    assert_eq!(first_reply["status"], "refused");
+    assert_eq!(first_reply["requestId"], "1123456789abcdef0123456789abcdef");
+    pump_until_ready(&mut fixture, "the second pipelined reply", |fixture| {
+        fixture.host.next_calls == 2
+    });
+    let second_reply = receive(fd);
+    assert_eq!(second_reply["status"], "refused");
+    assert_eq!(
+        second_reply["requestId"],
+        "2123456789abcdef0123456789abcdef"
+    );
+    assert_eq!(fixture.host.next_calls, 2);
+
+    let third = rpc::encode_frame(
+        &serde_json::to_vec(&request("session-next", "3123456789abcdef0123456789abcdef"))
+            .expect("third body"),
+    );
+    let split = third.len() / 2;
+    rpc::write_all_deadline(fd, &third[..split], Instant::now() + Duration::from_secs(1))
+        .expect("fragment write");
+    fixture.pump();
+    fixture.pump();
+    assert_eq!(fixture.host.next_calls, 2, "a fragment is not a frame");
+    rpc::write_all_deadline(fd, &third[split..], Instant::now() + Duration::from_secs(1))
+        .expect("rest write");
+    pump_until_ready(&mut fixture, "the fragmented reply", |fixture| {
+        fixture.host.next_calls == 3
+    });
+    let third_reply = receive(fd);
+    assert_eq!(third_reply["status"], "refused");
+    assert_eq!(third_reply["requestId"], "3123456789abcdef0123456789abcdef");
+    assert_eq!(fixture.host.next_calls, 3);
+    sys::close(fd);
+}
+
+#[test]
+fn a_registered_oversized_header_is_refused_without_a_body() {
+    let mut fixture = SocketFixture::new(
+        vec![cred(SESSION_UID, MAIN_PID)],
+        vec![Ok(MAIN_PID); 2],
+        happy_proc(MAIN_PID),
+    );
+    let fd = fixture.connect();
+    send(
+        fd,
+        &request("session-register", "0123456789abcdef0123456789abcdef"),
+    );
+    pump_until_ready(&mut fixture, "the registered runner", |fixture| {
+        fixture.server.registered()
+    });
+    assert_eq!(receive(fd)["status"], "ok");
+    let header = ((MAX_RUNNER_REQUEST_BYTES + 1) as u32).to_be_bytes();
+    rpc::write_all_deadline(fd, &header, Instant::now() + Duration::from_secs(1))
+        .expect("oversized header");
+    pump_until_ready(&mut fixture, "the refused oversized header", |fixture| {
+        !fixture.server.registered()
+    });
+    let response = receive(fd);
+    assert_eq!(response["status"], "refused");
+    assert!(error_of(&response).contains("exceeds"));
+    expect_closed(fd);
+    assert!(!fixture.server.registered());
+    sys::close(fd);
+}
+
+#[test]
+fn a_slow_partial_pending_connection_does_not_starve_a_register() {
+    let mut fixture = SocketFixture::new(
+        vec![cred(SESSION_UID, 7000), cred(SESSION_UID, MAIN_PID)],
+        vec![Ok(MAIN_PID)],
+        happy_proc(MAIN_PID),
+    );
+    let now = Instant::now();
+    let slow = fixture.connect();
+    let fast = fixture.connect();
+    fixture.pump_at(now);
+    assert_eq!(fixture.server.pending(), 2);
+    let header = (MAX_RUNNER_REQUEST_BYTES as u32).to_be_bytes();
+    let mut partial = header.to_vec();
+    partial.extend_from_slice(&[b'{'; 4096]);
+    rpc::write_all_deadline(slow, &partial, Instant::now() + Duration::from_secs(1))
+        .expect("slow partial");
+    send(
+        fast,
+        &request("session-register", "0123456789abcdef0123456789abcdef"),
+    );
+    pump_until_ready(&mut fixture, "the fast register", |fixture| {
+        fixture.server.registered()
+    });
+    let response = receive(fast);
+    assert_eq!(response["status"], "ok");
+    assert!(fixture.server.registered(), "the register was not starved");
+    assert_eq!(
+        fixture.server.pending(),
+        1,
+        "the slow incomplete connection remains pending"
+    );
+    sys::close(slow);
+    sys::close(fast);
 }

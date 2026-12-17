@@ -10,16 +10,21 @@
 //! The signal handling, the agent and the operation sequencing mirror
 //! `deps/es-de/es-core/src/bluetooth/BluetoothManagerBlueZ.cpp`.
 
+use super::bus::{
+    bus_error_text, connect_bus, describe_bus_error, ManagedObjects, ADAPTER_INTERFACE,
+    BLUEZ_SERVICE, DEVICE_INTERFACE, OBJECT_MANAGER_PATH,
+};
+use super::cleanup::clear_all_devices_until;
 use crate::bluetooth::state::{
-    describe_error, BluetoothDevice, BluetoothOp, BluetoothProperties, BluetoothPropertyValue,
-    BluetoothSnapshot, BluetoothState,
+    BluetoothDevice, BluetoothOp, BluetoothProperties, BluetoothPropertyValue, BluetoothSnapshot,
+    BluetoothState,
 };
 use crate::sys::log_event;
 use std::collections::BTreeMap;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use zbus::zvariant;
 
@@ -27,16 +32,10 @@ use zbus::zvariant;
 pub const MAX_COMMANDS: usize = 32;
 /// Every bus call is bounded; a stalled daemon surfaces as an error.
 pub const DBUS_TIMEOUT: Duration = Duration::from_secs(10);
-/// The synchronous factory-reset wipe.
-pub const FACTORY_RESET_TIMEOUT: Duration = Duration::from_secs(15);
 
 pub const AGENT_PATH: &str = "/org/nitropie/BluetoothAgent";
 pub const PAIRABLE_TIMEOUT: u32 = 180;
 
-const BLUEZ_SERVICE: &str = "org.bluez";
-const OBJECT_MANAGER_PATH: &str = "/";
-const ADAPTER_INTERFACE: &str = "org.bluez.Adapter1";
-const DEVICE_INTERFACE: &str = "org.bluez.Device1";
 const AGENT_MANAGER_PATH: &str = "/org/bluez";
 const AGENT_MANAGER_INTERFACE: &str = "org.bluez.AgentManager1";
 const AGENT_CAPABILITY: &str = "NoInputNoOutput";
@@ -92,8 +91,9 @@ pub trait BluetoothControl: Send + Sync {
     /// Enqueues a command. A full queue or a stopped worker is an error, never a
     /// block.
     fn try_command(&self, command: BluetoothCommand) -> Result<(), String>;
-    /// Removes every known BlueZ device. A missing service is an empty set.
-    fn clear_all_devices(&self, timeout: Duration) -> Result<(), String>;
+    /// Removes every known BlueZ device before `deadline`. A missing service is
+    /// an empty set.
+    fn clear_all_devices(&self, deadline: Instant) -> Result<(), String>;
 }
 
 /// The handle the supervision loop and the RPC dispatcher share.
@@ -128,8 +128,8 @@ impl BluetoothControl for BluetoothHandle {
         }
     }
 
-    fn clear_all_devices(&self, timeout: Duration) -> Result<(), String> {
-        clear_all_devices_at(None, timeout)
+    fn clear_all_devices(&self, deadline: Instant) -> Result<(), String> {
+        clear_all_devices_until(None, deadline)
     }
 }
 
@@ -221,19 +221,6 @@ pub fn agent_device_allowed(active: &Option<String>, device_path: &str) -> bool 
 /// The rejected error every non-pairing agent request carries.
 pub fn agent_rejected() -> &'static str {
     "org.bluez.Error.Rejected"
-}
-
-async fn connect_bus(bus_address: Option<&str>) -> Result<zbus::Connection, String> {
-    match bus_address {
-        Some(address) => zbus::connection::Builder::address(address)
-            .map_err(|error| bus_error_text(&error))?
-            .build()
-            .await
-            .map_err(|error| bus_error_text(&error)),
-        None => zbus::Connection::system()
-            .await
-            .map_err(|error| bus_error_text(&error)),
-    }
 }
 
 async fn run_worker<S: SnapshotSink>(
@@ -1084,207 +1071,6 @@ impl BluetoothAgent {
     }
 }
 
-/// The factory-reset wipe against the system bus, or against an explicit
-/// address (used by the integration tests' private bus). A missing service is
-/// an empty set; any other error is returned so a factory reset fails closed
-/// before touching profile data.
-pub fn clear_all_devices_at(bus_address: Option<&str>, timeout: Duration) -> Result<(), String> {
-    let address = bus_address.map(|address| address.to_string());
-    let (sender, receiver) = std::sync::mpsc::channel::<Result<(), String>>();
-    let worker = std::thread::Builder::new()
-        .name("bluetooth-clear".to_string())
-        .spawn(move || {
-            let runtime = match tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-            {
-                Ok(runtime) => runtime,
-                Err(error) => {
-                    let _ = sender.send(Err(error.to_string()));
-                    return;
-                }
-            };
-            let result = runtime.block_on(clear_all_devices_async(address.as_deref(), timeout));
-            let _ = sender.send(result);
-        });
-    let Ok(worker) = worker else {
-        return Err("cannot start the Bluetooth cleanup".to_string());
-    };
-    let result = match receiver.recv_timeout(timeout) {
-        Ok(result) => result,
-        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-            Err("the Bluetooth service did not answer within the cleanup timeout".to_string())
-        }
-        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-            Err("the Bluetooth cleanup failed".to_string())
-        }
-    };
-    if result.is_err() {
-        // The thread may still be blocked on a hung bus; nothing waits for it.
-        drop(worker);
-        return result;
-    }
-    let _ = worker.join();
-    result
-}
-
-async fn clear_all_devices_async(
-    bus_address: Option<&str>,
-    timeout: Duration,
-) -> Result<(), String> {
-    let connection = match tokio::time::timeout(timeout, connect_bus(bus_address)).await {
-        Ok(Ok(connection)) => connection,
-        Ok(Err(error)) if is_missing_service(&error) => return Ok(()),
-        Ok(Err(error)) => return Err(error),
-        Err(_) => return Err("the Bluetooth service did not answer".to_string()),
-    };
-    let manager = match tokio::time::timeout(
-        timeout,
-        zbus::fdo::ObjectManagerProxy::builder(&connection)
-            .destination(BLUEZ_SERVICE)
-            .map_err(|error| bus_error_text(&error))?
-            .path(OBJECT_MANAGER_PATH)
-            .map_err(|error| bus_error_text(&error))?
-            .build(),
-    )
-    .await
-    {
-        Ok(Ok(manager)) => manager,
-        Ok(Err(error)) if is_missing_service(&error.to_string()) => return Ok(()),
-        Ok(Err(error)) => return Err(describe_bus_error(&error)),
-        Err(_) => return Err("the Bluetooth service did not answer".to_string()),
-    };
-    let objects = match tokio::time::timeout(timeout, manager.get_managed_objects()).await {
-        Ok(Ok(objects)) => objects,
-        Ok(Err(error)) if is_missing_service(&error.to_string()) => return Ok(()),
-        Ok(Err(error)) => return Err(describe_fdo_error(&error)),
-        Err(_) => return Err("the Bluetooth service did not answer".to_string()),
-    };
-
-    for (adapter_path, device_path) in removable_devices(&objects) {
-        match tokio::time::timeout(
-            timeout,
-            remove_device(&connection, &adapter_path, &device_path),
-        )
-        .await
-        {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => return Err(error),
-            Err(_) => return Err("the Bluetooth service did not answer".to_string()),
-        }
-    }
-    Ok(())
-}
-
-/// The `(adapter, device)` pairs a factory reset removes: every
-/// `org.bluez.Device1` object under an adapter path. A child object of an
-/// adapter that is not a device (a media control, an advertisement) is not a
-/// device and is skipped.
-fn removable_devices(objects: &ManagedObjects) -> Vec<(String, String)> {
-    let mut pairs = Vec::new();
-    for (adapter_path, interfaces) in objects {
-        if !interfaces.contains_key(ADAPTER_INTERFACE) {
-            continue;
-        }
-        for (device_path, device_interfaces) in objects {
-            if device_path.as_str() == adapter_path.as_str() {
-                continue;
-            }
-            if !device_path
-                .as_str()
-                .starts_with(&format!("{adapter_path}/"))
-            {
-                continue;
-            }
-            if !device_interfaces.contains_key(DEVICE_INTERFACE) {
-                continue;
-            }
-            pairs.push((
-                adapter_path.as_str().to_string(),
-                device_path.as_str().to_string(),
-            ));
-        }
-    }
-    pairs.sort();
-    pairs
-}
-
-async fn remove_device(
-    connection: &zbus::Connection,
-    adapter_path: &str,
-    device_path: &str,
-) -> Result<(), String> {
-    let proxy = zbus::Proxy::new(connection, BLUEZ_SERVICE, adapter_path, ADAPTER_INTERFACE)
-        .await
-        .map_err(|error| bus_error_text(&error))?;
-    let object = zvariant::ObjectPath::try_from(device_path)
-        .map_err(|_| format!("invalid device path {device_path}"))?;
-    proxy
-        .call_method("RemoveDevice", &(object,))
-        .await
-        .map(|_| ())
-        .map_err(|error| bus_error_text(&error))
-}
-
-/// Anything the D-Bus stack returns is rendered through the canonical mapping
-/// where it carries a D-Bus error name, and by its own text otherwise.
-fn bus_error_text<E: BusErrorText>(error: &E) -> String {
-    error.bus_error_text()
-}
-
-trait BusErrorText {
-    fn bus_error_text(&self) -> String;
-}
-
-impl BusErrorText for zbus::Error {
-    fn bus_error_text(&self) -> String {
-        describe_bus_error(self)
-    }
-}
-
-impl BusErrorText for zbus::fdo::Error {
-    fn bus_error_text(&self) -> String {
-        describe_fdo_error(self)
-    }
-}
-
-impl BusErrorText for zvariant::Error {
-    fn bus_error_text(&self) -> String {
-        self.to_string()
-    }
-}
-
-impl BusErrorText for zbus::names::Error {
-    fn bus_error_text(&self) -> String {
-        self.to_string()
-    }
-}
-
-/// The user-facing text of a bus error. A D-Bus error name goes through the
-/// canonical mapping so a caller sees the same text the frontend showed.
-fn describe_bus_error(error: &zbus::Error) -> String {
-    match error {
-        zbus::Error::MethodError(name, detail, _) => {
-            describe_error(name.as_str(), detail.as_deref().unwrap_or(""))
-        }
-        other => other.to_string(),
-    }
-}
-
-fn describe_fdo_error(error: &zbus::fdo::Error) -> String {
-    match error {
-        zbus::fdo::Error::ZBus(error) => describe_bus_error(error),
-        other => other.to_string(),
-    }
-}
-
-fn is_missing_service(message: &str) -> bool {
-    message.contains("ServiceUnknown")
-        || message.contains("does not exist")
-        || message.contains("was not provided by any .service files")
-        || message.contains("not activatable")
-}
-
 fn value_bool(value: bool) -> BluetoothPropertyValue {
     BluetoothPropertyValue::Bool(value)
 }
@@ -1348,15 +1134,6 @@ fn convert_interfaces(
     }
     converted
 }
-
-/// The `GetManagedObjects` reply as zbus hands it over.
-type ManagedObjects = std::collections::HashMap<
-    zvariant::OwnedObjectPath,
-    std::collections::HashMap<
-        zbus::names::OwnedInterfaceName,
-        std::collections::HashMap<String, zvariant::OwnedValue>,
-    >,
->;
 
 fn convert_objects(objects: ManagedObjects) -> crate::bluetooth::state::BluetoothObjectMap {
     let mut result = crate::bluetooth::state::BluetoothObjectMap::new();
@@ -1433,7 +1210,6 @@ pub fn device_in_operation(snapshot: &BluetoothSnapshot, op: BluetoothOp) -> Vec
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bluetooth::state::BATTERY_INTERFACE;
 
     #[test]
     fn the_agent_serves_only_the_device_that_is_pairing() {
@@ -1535,95 +1311,5 @@ mod tests {
             Some(&BluetoothPropertyValue::Signed(-33))
         );
         assert_eq!(invalidated, vec!["Alias".to_string()]);
-    }
-
-    #[test]
-    fn method_errors_use_the_canonical_text() {
-        let message = zbus::Message::signal("/a", "org.example.Interface", "Changed")
-            .expect("builder")
-            .build(&())
-            .expect("message");
-        let name =
-            zbus::names::OwnedErrorName::try_from("org.bluez.Error.NotReady").expect("error name");
-        let error = zbus::Error::MethodError(name, Some("adapter off".to_string()), message);
-        assert_eq!(
-            describe_bus_error(&error),
-            "The Bluetooth adapter is not ready: adapter off"
-        );
-
-        let message = zbus::Message::signal("/a", "org.example.Interface", "Changed")
-            .expect("builder")
-            .build(&())
-            .expect("message");
-        let name =
-            zbus::names::OwnedErrorName::try_from("org.bluez.Error.Failed").expect("error name");
-        let failed = zbus::Error::MethodError(
-            name,
-            Some("br-connection-profile-unavailable".to_string()),
-            message,
-        );
-        assert_eq!(
-            describe_bus_error(&failed),
-            "br-connection-profile-unavailable",
-            "org.bluez.Error.Failed prefers the reason"
-        );
-    }
-
-    #[test]
-    fn only_device_objects_are_removed_by_the_factory_reset() {
-        fn object(
-            interfaces: &[&str],
-        ) -> std::collections::HashMap<
-            zbus::names::OwnedInterfaceName,
-            std::collections::HashMap<String, zvariant::OwnedValue>,
-        > {
-            interfaces
-                .iter()
-                .map(|name| {
-                    (
-                        zbus::names::OwnedInterfaceName::try_from(*name).expect("interface"),
-                        std::collections::HashMap::new(),
-                    )
-                })
-                .collect()
-        }
-
-        let mut objects: ManagedObjects = std::collections::HashMap::new();
-        for (path, interfaces) in [
-            ("/org/bluez/hci0", &[ADAPTER_INTERFACE][..]),
-            ("/org/bluez/hci0/dev_AA", &[DEVICE_INTERFACE]),
-            ("/org/bluez/hci0/media", &["org.bluez.MediaControl1"]),
-            ("/org/bluez/hci1", &[ADAPTER_INTERFACE]),
-            ("/org/bluez/hci1/dev_BB", &[DEVICE_INTERFACE]),
-            ("/org/bluez/hci1/child", &[BATTERY_INTERFACE]),
-            (
-                "/org/bluez/hci1/dev_CC",
-                &[DEVICE_INTERFACE, BATTERY_INTERFACE],
-            ),
-        ] {
-            objects.insert(
-                zvariant::OwnedObjectPath::try_from(path).expect("path"),
-                object(interfaces),
-            );
-        }
-
-        assert_eq!(
-            removable_devices(&objects),
-            vec![
-                (
-                    "/org/bluez/hci0".to_string(),
-                    "/org/bluez/hci0/dev_AA".to_string()
-                ),
-                (
-                    "/org/bluez/hci1".to_string(),
-                    "/org/bluez/hci1/dev_BB".to_string()
-                ),
-                (
-                    "/org/bluez/hci1".to_string(),
-                    "/org/bluez/hci1/dev_CC".to_string()
-                ),
-            ],
-            "non-Device1 children and the adapters themselves are never removed"
-        );
     }
 }

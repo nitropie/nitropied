@@ -180,6 +180,9 @@ enum Event {
         path: String,
     },
     RemoveAllNetworks,
+    RemoveAllNetworksEntered {
+        path: String,
+    },
     Disconnect,
     Scan,
     NetworkSelected {
@@ -217,6 +220,7 @@ struct Shared {
     events: Mutex<Vec<Event>>,
     add_release: tokio::sync::Notify,
     save_release: tokio::sync::Notify,
+    remove_all_release: tokio::sync::Notify,
     interface_gate: Mutex<Option<InterfaceGate>>,
 }
 
@@ -315,6 +319,7 @@ struct Model {
     suppress_network_selected: bool,
     hold_add_network: bool,
     hold_save_config: bool,
+    hold_remove_all_path: Option<String>,
     scan_failure: Option<String>,
     select_failure: Option<String>,
     remove_all_failure: Option<String>,
@@ -345,6 +350,7 @@ impl Model {
             suppress_network_selected: false,
             hold_add_network: false,
             hold_save_config: false,
+            hold_remove_all_path: None,
             scan_failure: None,
             select_failure: None,
             remove_all_failure: None,
@@ -980,6 +986,23 @@ impl FakeInterface {
         #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
     ) -> Result<(), FakeError> {
         self.shared.emit(Event::RemoveAllNetworks);
+        let hold = self
+            .shared
+            .model
+            .lock()
+            .expect("fake model")
+            .hold_remove_all_path
+            .as_deref()
+            == Some(self.path.as_str());
+        if hold {
+            let notified = self.shared.remove_all_release.notified();
+            tokio::pin!(notified);
+            let _ = notified.as_mut().enable();
+            self.shared.emit(Event::RemoveAllNetworksEntered {
+                path: self.path.clone(),
+            });
+            notified.await;
+        }
         if let Some(name) = self
             .shared
             .model
@@ -1387,6 +1410,7 @@ impl FakeWpaSupplicant {
             events: Mutex::new(Vec::new()),
             add_release: tokio::sync::Notify::new(),
             save_release: tokio::sync::Notify::new(),
+            remove_all_release: tokio::sync::Notify::new(),
             interface_gate: Mutex::new(None),
         });
 
@@ -1587,6 +1611,18 @@ impl FakeWpaSupplicant {
         self.shared.save_release.notify_waiters();
     }
 
+    fn set_hold_remove_all(&self, path: Option<&str>) {
+        self.shared
+            .model
+            .lock()
+            .expect("fake model")
+            .hold_remove_all_path = path.map(|path| path.to_string());
+    }
+
+    fn release_remove_all(&self) {
+        self.shared.remove_all_release.notify_waiters();
+    }
+
     fn set_remove_all_failure(&self, name: Option<&str>) {
         self.shared
             .model
@@ -1651,7 +1687,7 @@ impl BluetoothControl for NoBluetoothControl {
         Ok(())
     }
 
-    fn clear_all_devices(&self, _timeout: Duration) -> Result<(), String> {
+    fn clear_all_devices(&self, _deadline: std::time::Instant) -> Result<(), String> {
         Ok(())
     }
 }
@@ -2218,7 +2254,7 @@ fn handle_request(
         backup_root: Path::new("/tmp"),
         seed_defaults: &[],
         settings_policy: &[],
-        runner: &SystemRunner,
+        runner: &SystemRunner::new(),
         now: NOW,
         bluetooth: &NoBluetoothControl,
         wifi: handle.as_ref(),
@@ -3239,8 +3275,29 @@ fn multi_topic_subscribe_streams_wifi_events() {
     assert_eq!(event["snapshot"]["activeSsid"], serde_json::json!("Open"));
 }
 
+fn wipe_serial() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+#[cfg(target_os = "linux")]
+fn cleanup_threads(name: &str) -> usize {
+    let Ok(entries) = std::fs::read_dir("/proc/self/task") else {
+        return 0;
+    };
+    entries
+        .filter_map(|entry| entry.ok())
+        .filter(|entry| {
+            std::fs::read_to_string(entry.path().join("comm"))
+                .map(|text| text.trim() == name)
+                .unwrap_or(false)
+        })
+        .count()
+}
+
 #[test]
 fn the_factory_reset_wipes_every_network() {
+    let _serial = wipe_serial();
     let mut session = Session::start_with("wipe", RfkillKind::Regular, None, |fake| {
         fake.add_saved_network(b"Home", "WPA-PSK", true);
         fake.add_saved_network(b"Cafe", "WPA-PSK", true);
@@ -3263,6 +3320,7 @@ fn the_factory_reset_wipes_every_network() {
 
 #[test]
 fn the_factory_reset_treats_a_missing_service_as_an_empty_set() {
+    let _serial = wipe_serial();
     let bus = PrivateBus::start();
     let result = clear_all_networks_at(Some(&bus.address), Duration::from_secs(5));
     assert!(
@@ -3273,6 +3331,7 @@ fn the_factory_reset_treats_a_missing_service_as_an_empty_set() {
 
 #[test]
 fn the_factory_reset_fails_closed_on_a_bus_error() {
+    let _serial = wipe_serial();
     let mut session = Session::start_with("wipe-fail", RfkillKind::Regular, None, |fake| {
         fake.add_saved_network(b"Home", "WPA-PSK", true);
         fake.set_remove_all_failure(Some("fi.w1.wpa_supplicant1.Error.Failed"));
@@ -3397,4 +3456,93 @@ fn a_stalled_daemon_never_blocks_supervision_or_profile_rpcs() {
 
     resolver.release();
     session.wait_event("a queued scan", |event| matches!(event, Event::Scan));
+}
+
+#[test]
+fn the_wipe_stops_starting_removals_at_the_deadline_and_joins_its_worker() {
+    let _serial = wipe_serial();
+    let mut session = Session::start_with("wipe-deadline", RfkillKind::Regular, None, |fake| {
+        fake.add_saved_network(b"Home", "WPA-PSK", true);
+        fake.add_saved_network(b"Cafe", "WPA-PSK", true);
+    });
+    session.wait_saved_network("Home");
+    session.wait_saved_network("Cafe");
+    session.fake.set_hold_remove_all(Some(P2P_PATH));
+    let started = Instant::now();
+    let error = clear_all_networks_at(Some(session.address()), Duration::from_millis(250))
+        .expect_err("a stalled first interface must time out");
+    let elapsed = started.elapsed();
+    assert!(
+        error.contains("cleanup deadline") && error.contains("cleared 0 of 2 interfaces"),
+        "the partial completion must be reported: {error}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "the wipe was not bounded: {elapsed:?}"
+    );
+    assert_eq!(
+        session.event_count(|event| matches!(event, Event::RemoveAllNetworks)),
+        1,
+        "only the in-flight removal started before the deadline"
+    );
+    assert_eq!(
+        session.event_count(|event| matches!(event, Event::RemoveAllNetworksEntered { .. })),
+        1
+    );
+    #[cfg(target_os = "linux")]
+    assert_eq!(
+        cleanup_threads("wifi-clear"),
+        0,
+        "the timed-out cleanup worker must be joined before returning"
+    );
+    assert_eq!(session.fake.network_count(), 2, "nothing was removed yet");
+    session.fake.release_remove_all();
+    std::thread::sleep(Duration::from_millis(150));
+    assert_eq!(
+        session.event_count(|event| matches!(event, Event::RemoveAllNetworks)),
+        1,
+        "no removal call may start after the timeout"
+    );
+    assert_eq!(
+        session.event_count(|event| matches!(event, Event::SaveConfig)),
+        0,
+        "the cancelled worker must not issue the follow-up SaveConfig"
+    );
+}
+
+#[test]
+fn the_wipe_reports_partial_interface_completion_and_starts_no_more_calls() {
+    let _serial = wipe_serial();
+    let mut session = Session::start_with("wipe-partial", RfkillKind::Regular, None, |fake| {
+        fake.add_saved_network(b"Home", "WPA-PSK", true);
+    });
+    session.wait_saved_network("Home");
+    session.fake.set_hold_remove_all(Some(INTERFACE_PATH));
+    let started = Instant::now();
+    let error = clear_all_networks_at(Some(session.address()), Duration::from_millis(250))
+        .expect_err("a stalled second interface must time out");
+    assert!(started.elapsed() < Duration::from_secs(3));
+    assert!(
+        error.contains("cleanup deadline") && error.contains("cleared 1 of 2 interfaces"),
+        "the partial completion must be reported: {error}"
+    );
+    assert_eq!(
+        session.event_count(|event| matches!(event, Event::RemoveAllNetworks)),
+        2,
+        "the first interface cleared and the second started once"
+    );
+    assert_eq!(
+        session.event_count(|event| matches!(event, Event::SaveConfig)),
+        1,
+        "only the completed interface saved its config"
+    );
+    #[cfg(target_os = "linux")]
+    assert_eq!(cleanup_threads("wifi-clear"), 0);
+    session.fake.release_remove_all();
+    std::thread::sleep(Duration::from_millis(150));
+    assert_eq!(
+        session.event_count(|event| matches!(event, Event::RemoveAllNetworks)),
+        2,
+        "the stalled removal must not be retried after the deadline"
+    );
 }

@@ -15,7 +15,6 @@ use crate::rpc::wire::{
 use std::collections::HashSet;
 use std::path::Path;
 use std::path::PathBuf;
-use std::time::Duration;
 
 use crate::rpc::tests::{
     cred, device_settings_db, device_settings_request, live_with, subscribe_request, trust,
@@ -58,7 +57,7 @@ fn session_status_reports_the_live_child_and_the_empty_state() {
         backup_root: Path::new("/nonexistent/backups"),
         seed_defaults: &[],
         settings_policy: &[],
-        runner: &crate::system_ops::SystemRunner,
+        runner: &crate::system_ops::SystemRunner::new(),
         now: "2026-01-01T00:00:00Z",
         bluetooth: &crate::bluetooth::NoBluetooth,
         wifi: &crate::wifi::NoWifi,
@@ -622,7 +621,7 @@ impl crate::bluetooth::BluetoothControl for RecordingBluetooth {
         Ok(())
     }
 
-    fn clear_all_devices(&self, _timeout: Duration) -> Result<(), String> {
+    fn clear_all_devices(&self, _deadline: std::time::Instant) -> Result<(), String> {
         Ok(())
     }
 }
@@ -675,7 +674,7 @@ fn dispatch_bluetooth_at(
         backup_root: Path::new("/nonexistent/backups"),
         seed_defaults: &[],
         settings_policy: &[],
-        runner: &crate::system_ops::SystemRunner,
+        runner: &crate::system_ops::SystemRunner::new(),
         now: "2026-01-01T00:00:00Z",
         bluetooth: control,
         wifi: &crate::wifi::NoWifi,
@@ -1043,7 +1042,7 @@ impl crate::wifi::WifiControl for RecordingWifi {
         Ok(())
     }
 
-    fn clear_all_networks(&self, _timeout: std::time::Duration) -> Result<(), String> {
+    fn clear_all_networks(&self, _deadline: std::time::Instant) -> Result<(), String> {
         Ok(())
     }
 }
@@ -1067,7 +1066,7 @@ fn dispatch_wifi(request: &RpcRequest, control: &RecordingWifi) -> RpcResponse {
         backup_root: Path::new("/nonexistent/backups"),
         seed_defaults: &[],
         settings_policy: &[],
-        runner: &crate::system_ops::SystemRunner,
+        runner: &crate::system_ops::SystemRunner::new(),
         now: "2026-01-01T00:00:00Z",
         bluetooth: &crate::bluetooth::NoBluetooth,
         wifi: control,

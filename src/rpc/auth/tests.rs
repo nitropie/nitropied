@@ -311,7 +311,7 @@ fn chooser_and_onboarding_may_subscribe_but_not_mutate() {
             backup_root: Path::new("/nonexistent/backups"),
             seed_defaults: &[],
             settings_policy: &[],
-            runner: &crate::system_ops::SystemRunner,
+            runner: &crate::system_ops::SystemRunner::new(),
             now: "2026-01-01T00:00:00Z",
             bluetooth: &crate::bluetooth::NoBluetooth,
             wifi: &crate::wifi::NoWifi,

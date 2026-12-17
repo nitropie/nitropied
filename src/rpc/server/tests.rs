@@ -541,3 +541,205 @@ fn an_idle_subscriber_does_not_register_pollout() {
     );
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[cfg(target_os = "linux")]
+fn pump_with<F>(server: &mut RpcServer, now: Instant, handler: &mut F)
+where
+    F: FnMut(&PeerCred, &RpcRequest) -> Handled,
+{
+    let mut fds = Vec::new();
+    let slots = server.append_poll(&mut fds);
+    let mut wait = fds.clone();
+    for entry in &mut wait {
+        entry.revents = 0;
+    }
+    let _ = sys::poll(&mut wait, 50);
+    server.service(&wait, &slots, now, handler);
+}
+
+#[cfg(target_os = "linux")]
+fn framing_server(label: &str) -> (std::path::PathBuf, RpcServer) {
+    let root = std::env::temp_dir().join(format!(
+        "nitropied-rpc-{label}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&root).expect("root");
+    let server =
+        RpcServer::bind(&root, (crate::sys::geteuid(), crate::sys::getegid())).expect("bind");
+    (root, server)
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn fragmented_maximum_frames_and_trailing_data_are_served_once() {
+    use std::io::{Read, Write};
+
+    let (root, mut server) = framing_server("fragment");
+    let now = Instant::now();
+    let mut client = std::os::unix::net::UnixStream::connect(server.path()).expect("connect");
+    client
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .expect("timeout");
+    let mut max_request = request("profile-list");
+    max_request.payload.summary = Some(String::new());
+    let base = serde_json::to_vec(&max_request).expect("base").len();
+    let padding = MAX_REQUEST_BYTES - base;
+    max_request.payload.summary = Some("x".repeat(padding));
+    let body = serde_json::to_vec(&max_request).expect("body");
+    assert_eq!(body.len(), MAX_REQUEST_BYTES);
+    let frame = encode_frame(&body);
+    let handled = std::cell::Cell::new(0usize);
+    let seen_padding = std::cell::Cell::new(None);
+    let mut handler = |_cred: &PeerCred, request: &RpcRequest| {
+        handled.set(handled.get() + 1);
+        seen_padding.set(request.payload.summary.as_ref().map(|value| value.len()));
+        Handled::Reply(RpcResponse::ok(
+            &request.request_id,
+            serde_json::json!({"ok": true}),
+        ))
+    };
+
+    client.write_all(&frame[..2]).expect("header part");
+    pump_with(&mut server, now, &mut handler);
+    pump_with(&mut server, now, &mut handler);
+    assert_eq!(handled.get(), 0, "a fragmented header must not be served");
+    client.write_all(&frame[2..4]).expect("header rest");
+    pump_with(&mut server, now, &mut handler);
+    assert_eq!(handled.get(), 0, "an incomplete body must not be served");
+
+    let split = frame.len() - 100;
+    let mut cursor = 4;
+    while cursor < split {
+        let end = (cursor + 4096).min(split);
+        client.write_all(&frame[cursor..end]).expect("body chunk");
+        cursor = end;
+        pump_with(&mut server, now, &mut handler);
+        pump_with(&mut server, now, &mut handler);
+        assert_eq!(handled.get(), 0, "the maximum frame is not complete yet");
+    }
+    client.write_all(&frame[cursor..]).expect("body tail");
+    let second = serde_json::to_vec(&request("session-status")).expect("second body");
+    client
+        .write_all(&encode_frame(&second))
+        .expect("pipelined trailing frame");
+    pump_with(&mut server, now, &mut handler);
+    pump_with(&mut server, now, &mut handler);
+    assert_eq!(
+        handled.get(),
+        1,
+        "the complete frame is served exactly once"
+    );
+    assert_eq!(seen_padding.get(), Some(padding));
+    let mut reply = Vec::new();
+    client.read_to_end(&mut reply).expect("reply");
+    let length = frame_length([reply[0], reply[1], reply[2], reply[3]]);
+    let response: RpcResponse =
+        serde_json::from_slice(&reply[4..4 + length]).expect("response json");
+    assert_eq!(response.status, Status::Ok);
+    assert_eq!(server.pending(), 0, "the one-shot connection is closed");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn an_oversized_header_is_refused_on_the_fourth_byte_without_a_body() {
+    use std::io::{Read, Write};
+
+    let (root, mut server) = framing_server("oversized-header");
+    let now = Instant::now();
+    let mut client = std::os::unix::net::UnixStream::connect(server.path()).expect("connect");
+    client
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .expect("timeout");
+    let header = ((MAX_REQUEST_BYTES + 1) as u32).to_be_bytes();
+    let mut handler = |_cred: &PeerCred, _request: &RpcRequest| -> Handled {
+        panic!("no handler may run for an oversized frame")
+    };
+    client.write_all(&header[..3]).expect("first three bytes");
+    pump_with(&mut server, now, &mut handler);
+    pump_with(&mut server, now, &mut handler);
+    assert_eq!(server.pending(), 1, "three header bytes are incomplete");
+    client.write_all(&header[3..]).expect("fourth byte");
+    pump_with(&mut server, now, &mut handler);
+    pump_with(&mut server, now, &mut handler);
+    assert_eq!(
+        server.pending(),
+        0,
+        "the oversized header must be refused immediately without waiting for a body"
+    );
+    let mut reply = Vec::new();
+    client.read_to_end(&mut reply).expect("refusal");
+    assert!(!reply.is_empty());
+    let length = frame_length([reply[0], reply[1], reply[2], reply[3]]);
+    let response: RpcResponse =
+        serde_json::from_slice(&reply[4..4 + length]).expect("response json");
+    assert_eq!(response.status, Status::Refused);
+    assert!(
+        response.error.unwrap_or_default().contains("exceeds"),
+        "the refusal names the request cap"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_slow_partial_connection_does_not_starve_another_client() {
+    use std::io::{Read, Write};
+
+    let (root, mut server) = framing_server("fair");
+    let now = Instant::now();
+    let mut slow = std::os::unix::net::UnixStream::connect(server.path()).expect("slow connect");
+    let header = (MAX_REQUEST_BYTES as u32).to_be_bytes();
+    slow.write_all(&header).expect("slow header");
+    slow.write_all(&[b'{'; 4096]).expect("slow partial body");
+    pump_with(
+        &mut server,
+        now,
+        &mut |_cred: &PeerCred, _request: &RpcRequest| {
+            Handled::Reply(RpcResponse::refused("", "unreachable".to_string()))
+        },
+    );
+    pump_with(
+        &mut server,
+        now,
+        &mut |_cred: &PeerCred, _request: &RpcRequest| {
+            Handled::Reply(RpcResponse::refused("", "unreachable".to_string()))
+        },
+    );
+    assert_eq!(server.pending(), 1);
+
+    let mut fast = std::os::unix::net::UnixStream::connect(server.path()).expect("fast connect");
+    fast.set_read_timeout(Some(Duration::from_secs(2)))
+        .expect("timeout");
+    let fast_body = serde_json::to_vec(&request("profile-list")).expect("fast body");
+    fast.write_all(&encode_frame(&fast_body))
+        .expect("fast request");
+    let handled_fast = std::cell::Cell::new(false);
+    let mut handler = |_cred: &PeerCred, request: &RpcRequest| -> Handled {
+        handled_fast.set(true);
+        Handled::Reply(RpcResponse::ok(
+            &request.request_id,
+            serde_json::json!({"ok": true}),
+        ))
+    };
+    pump_with(&mut server, now, &mut handler);
+    pump_with(&mut server, now, &mut handler);
+    assert!(
+        handled_fast.get(),
+        "the complete client must be served while the slow one is incomplete"
+    );
+    assert_eq!(
+        server.pending(),
+        1,
+        "the slow partial connection remains pending"
+    );
+    let mut reply = Vec::new();
+    fast.read_to_end(&mut reply).expect("fast reply");
+    assert!(!reply.is_empty());
+    drop(slow);
+    let _ = std::fs::remove_dir_all(&root);
+}

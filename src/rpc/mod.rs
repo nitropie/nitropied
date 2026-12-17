@@ -10,6 +10,7 @@
 mod auth;
 mod client;
 mod dispatch;
+mod frame;
 mod server;
 mod wire;
 
@@ -19,6 +20,7 @@ pub use auth::{
 };
 pub use client::call;
 pub use dispatch::{dispatch, is_valid_device_path, Dispatched, LiveContext};
+pub(crate) use frame::{FrameRead, FrameReader};
 pub use server::{RpcServer, Slots};
 pub use wire::{
     encode_frame, frame_length, unavailable_bluetooth_snapshot, unavailable_wifi_snapshot,

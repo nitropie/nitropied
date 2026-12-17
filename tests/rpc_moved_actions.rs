@@ -35,7 +35,7 @@ impl BluetoothControl for NoBluetooth {
         Err("the Bluetooth service is unavailable".to_string())
     }
 
-    fn clear_all_devices(&self, _timeout: std::time::Duration) -> Result<(), String> {
+    fn clear_all_devices(&self, _deadline: std::time::Instant) -> Result<(), String> {
         Ok(())
     }
 }
@@ -107,7 +107,7 @@ impl Fixture {
             },
             seen: HashSet::new(),
             seed_defaults: vec![setting("Theme", "string", "linear")],
-            runner: SystemRunner,
+            runner: SystemRunner::new(),
             next_id: 0,
         }
     }

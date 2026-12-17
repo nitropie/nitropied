@@ -38,6 +38,40 @@ pub(crate) fn log_event(event: &str, detail: &str) {
     let _ = emit_json(&serde_json::json!({"event": event, "detail": detail}));
 }
 
+/// Overwrites `bytes` with zeros using volatile writes so the compiler cannot
+/// remove the overwrite as dead code.
+///
+/// Erasure guarantee: this zeroizes exactly the live bytes of the caller-owned
+/// buffer before that buffer is reused or released. It does not lock pages,
+/// prevent swapping or core dumps, erase copies the kernel, the allocator,
+/// zbus/serde temporary values, or earlier reallocations may have made, and it
+/// gives no guarantee about bytes past the slice length. Callers may only
+/// claim erasure of the owned buffers they scrub here before dropping them.
+/// Every write is a volatile store through a live mutable slice reference.
+pub(crate) fn zeroize_volatile(bytes: &mut [u8]) {
+    for byte in bytes.iter_mut() {
+        unsafe { std::ptr::write_volatile(byte, 0) };
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Overwrites and clears an owned credential string's heap buffer. See
+/// [`zeroize_volatile`] for what is and is not guaranteed.
+pub(crate) fn scrub_string(value: &mut String) {
+    if value.is_empty() {
+        return;
+    }
+    let mut bytes = std::mem::take(value).into_bytes();
+    zeroize_volatile(&mut bytes);
+}
+
+/// Overwrites and clears an optional owned credential string.
+pub(crate) fn scrub_optional_string(value: &mut Option<String>) {
+    if let Some(mut text) = value.take() {
+        scrub_string(&mut text);
+    }
+}
+
 fn c_path(path: &Path) -> io::Result<CString> {
     // No interior NUL is possible: callers validate paths before use, and the
     // conversion is fallible here so a NUL can never reach libc.

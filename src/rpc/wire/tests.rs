@@ -40,6 +40,23 @@ fn read_exact_never_over_reads_across_frames() {
 }
 
 #[test]
+fn request_and_payload_drop_scrub_synthetic_credentials() {
+    let mut request = request("factory-reset");
+    request.payload.passcode = Some("482913".to_string());
+    request.payload.guest_passcode = Some("654321".to_string());
+    request.payload.passphrase = Some(crate::wifi::Secret::new("correct-horse"));
+    request.payload.scrub_credentials();
+    assert!(request.payload.passcode.is_none());
+    assert!(request.payload.guest_passcode.is_none());
+    assert!(request.payload.passphrase.is_none());
+    request.payload.passcode = Some("482913".to_string());
+    let action = request.clone().into_action_request(Action::SetPasscode);
+    assert_eq!(action.passcode.as_deref(), Some("482913"));
+    drop(request);
+    drop(action);
+}
+
+#[test]
 fn decodes_a_valid_request_and_rejects_a_bad_schema() {
     let request = request("set-passcode");
     let body = serde_json::to_vec(&request).expect("encode");

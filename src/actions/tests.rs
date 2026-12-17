@@ -129,7 +129,7 @@ fn set_setting(fixture: &Fixture, key: &str, value: &str) {
 
 /// Counts the BlueZ wipe the factory reset performs.
 struct RecordingBluetooth {
-    cleared: Mutex<Vec<std::time::Duration>>,
+    cleared: Mutex<Vec<std::time::Instant>>,
     result: Result<(), String>,
 }
 
@@ -162,14 +162,14 @@ impl crate::bluetooth::BluetoothControl for RecordingBluetooth {
         Ok(())
     }
 
-    fn clear_all_devices(&self, timeout: std::time::Duration) -> Result<(), String> {
-        self.cleared.lock().expect("cleared").push(timeout);
+    fn clear_all_devices(&self, deadline: std::time::Instant) -> Result<(), String> {
+        self.cleared.lock().expect("cleared").push(deadline);
         self.result.clone()
     }
 }
 
 struct RecordingWifi {
-    cleared: Mutex<Vec<std::time::Duration>>,
+    cleared: Mutex<Vec<std::time::Instant>>,
     result: Result<(), String>,
 }
 
@@ -202,8 +202,8 @@ impl crate::wifi::WifiControl for RecordingWifi {
         Ok(())
     }
 
-    fn clear_all_networks(&self, timeout: std::time::Duration) -> Result<(), String> {
-        self.cleared.lock().expect("cleared").push(timeout);
+    fn clear_all_networks(&self, deadline: std::time::Instant) -> Result<(), String> {
+        self.cleared.lock().expect("cleared").push(deadline);
         self.result.clone()
     }
 }
@@ -1178,7 +1178,9 @@ fn factory_reset_requires_an_admin_passcode_and_wipes_everything_but_the_library
     assert!(runner.calls().is_empty(), "no bus call before auth");
 
     value["passcode"] = json!(PASSCODE);
+    let started = std::time::Instant::now();
     let outcome = perform(&envelope(value), ADMIN_ID, &context).expect("factory reset");
+    let finished = std::time::Instant::now();
     assert_eq!(outcome.route, RouteHint::Onboarding);
     assert!(outcome.rebuild);
     let reset = Device::open(&fixture.database()).expect("reset database");
@@ -1237,6 +1239,28 @@ fn factory_reset_requires_an_admin_passcode_and_wipes_everything_but_the_library
         bluetooth.clear_count(),
         1,
         "the BlueZ wipe goes through the daemon channel"
+    );
+    let wifi_deadline = wifi.cleared.lock().expect("cleared")[0];
+    let bluetooth_deadline = bluetooth.cleared.lock().expect("cleared")[0];
+    assert_eq!(
+        wifi_deadline, bluetooth_deadline,
+        "both hardware wipes must share one absolute deadline"
+    );
+    assert_eq!(
+        crate::system_ops::FACTORY_RESET_CLEANUP_BUDGET
+            + crate::system_ops::FACTORY_RESET_REPLY_MARGIN,
+        crate::protocol::RUNNER_CALL_DEADLINE,
+        "cleanup and its margin must fit the runner call deadline"
+    );
+    assert!(
+        wifi_deadline >= started + crate::system_ops::FACTORY_RESET_CLEANUP_BUDGET
+            && wifi_deadline <= finished + crate::system_ops::FACTORY_RESET_CLEANUP_BUDGET,
+        "the reset cleanup budget must leave room inside the runner deadline"
+    );
+    assert!(
+        wifi_deadline + crate::system_ops::FACTORY_RESET_REPLY_MARGIN
+            <= finished + crate::protocol::RUNNER_CALL_DEADLINE,
+        "the deadline plus its margin must fit inside the runner call deadline"
     );
 }
 

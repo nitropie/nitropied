@@ -1,8 +1,9 @@
 use super::auth::PeerCred;
+use super::frame::{FrameRead, FrameReader};
 use super::wire::{
-    decode_request, encode_frame, frame_length, unavailable_snapshot, write_all_deadline, Handled,
-    RpcEvent, RpcRequest, RpcResponse, Topic, MAX_PENDING_CONNECTIONS, MAX_REQUEST_BYTES,
-    MAX_RESPONSE_BYTES, MAX_SUBSCRIBERS, SERVER_READ_TIMEOUT, SERVER_WRITE_TIMEOUT, SOCKET_FILE,
+    decode_request, encode_frame, unavailable_snapshot, write_all_deadline, Handled, RpcEvent,
+    RpcRequest, RpcResponse, Topic, MAX_PENDING_CONNECTIONS, MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES,
+    MAX_SUBSCRIBERS, SERVER_READ_TIMEOUT, SERVER_WRITE_TIMEOUT, SOCKET_FILE,
 };
 use crate::error::Refusal;
 use crate::sys;
@@ -13,7 +14,7 @@ use std::time::Instant;
 
 struct Pending {
     fd: i32,
-    buffer: Vec<u8>,
+    reader: FrameReader,
     deadline: Instant,
     cred: PeerCred,
 }
@@ -356,7 +357,7 @@ impl RpcServer {
                     }
                     self.pending.push(Pending {
                         fd,
-                        buffer: Vec::new(),
+                        reader: FrameReader::new(MAX_REQUEST_BYTES),
                         deadline: now + SERVER_READ_TIMEOUT,
                         cred,
                     });
@@ -374,42 +375,28 @@ impl RpcServer {
         let Some(index) = self.pending.iter().position(|entry| entry.fd == fd) else {
             return;
         };
-        let mut chunk = [0u8; 8192];
-        loop {
-            match sys::read_fd(fd, &mut chunk) {
-                Ok(0) => {
-                    self.close_at(index);
-                    return;
-                }
-                Ok(count) => {
-                    self.pending[index]
-                        .buffer
-                        .extend_from_slice(&chunk[..count]);
-                }
-                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
-                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(_) => {
-                    self.close_at(index);
-                    return;
-                }
+        match self.pending[index].reader.read_available(fd) {
+            FrameRead::NeedMore => return,
+            FrameRead::Eof | FrameRead::Error => {
+                self.close_at(index);
+                return;
             }
+            FrameRead::Oversized(_) => {
+                let response = RpcResponse::refused(
+                    "",
+                    format!("rpc request exceeds {MAX_REQUEST_BYTES} bytes"),
+                );
+                self.reply(index, &response, now);
+                return;
+            }
+            FrameRead::Complete => {}
         }
-        let buffer = &self.pending[index].buffer;
-        if buffer.len() < 4 {
-            return;
-        }
-        let length = frame_length([buffer[0], buffer[1], buffer[2], buffer[3]]);
-        if length > MAX_REQUEST_BYTES {
-            let response =
-                RpcResponse::refused("", format!("rpc request exceeds {MAX_REQUEST_BYTES} bytes"));
-            self.reply(index, &response, now);
-            return;
-        }
-        if buffer.len() < 4 + length {
-            return;
-        }
-        let body = buffer[4..4 + length].to_vec();
-        let request = match decode_request(&body) {
+        let decoded = {
+            let request = decode_request(self.pending[index].reader.body());
+            self.pending[index].reader.finish_frame();
+            request
+        };
+        let request = match decoded {
             Ok(request) => request,
             Err(err) => {
                 let response = RpcResponse::refused("", err.0);
@@ -418,7 +405,9 @@ impl RpcServer {
             }
         };
         let cred = self.pending[index].cred;
-        match handler(&cred, &request) {
+        let handled = handler(&cred, &request);
+        drop(request);
+        match handled {
             Handled::Reply(response) => self.reply(index, &response, now),
             Handled::Subscribed { response, topics } => {
                 if self.subscribers.len() >= MAX_SUBSCRIBERS {

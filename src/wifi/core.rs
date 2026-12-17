@@ -1,4 +1,5 @@
-use super::worker::{zeroize_volatile, Secret, WifiCommand};
+use super::worker::{Secret, WifiCommand};
+use crate::sys::zeroize_volatile;
 use crate::wifi::state::{
     WifiBss, WifiKeyMgmt, WifiOp, WifiSavedNetwork, WifiSecurity, WifiSnapshot, WifiState,
 };

@@ -969,7 +969,7 @@ impl crate::bluetooth::BluetoothControl for RecordingBluetooth {
         Ok(())
     }
 
-    fn clear_all_devices(&self, _timeout: Duration) -> Result<(), String> {
+    fn clear_all_devices(&self, _deadline: std::time::Instant) -> Result<(), String> {
         Ok(())
     }
 }

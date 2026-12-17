@@ -576,7 +576,7 @@ fn wifi_action(
 fn passphrase_from_stdin() -> Result<Secret, Refusal> {
     let mut buffer = Vec::new();
     if let Err(error) = std::io::stdin().lock().read_until(b'\n', &mut buffer) {
-        crate::wifi::worker::zeroize_volatile(&mut buffer);
+        crate::sys::zeroize_volatile(&mut buffer);
         return Err(Refusal(format!(
             "cannot read the Wi-Fi passphrase from stdin: {error}"
         )));

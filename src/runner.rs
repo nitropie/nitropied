@@ -6,7 +6,7 @@
 
 use crate::error::Refusal;
 use crate::proc_source::{MainPidSource, ProcFacts};
-use crate::rpc::{self, PeerCred, SessionTrust};
+use crate::rpc::{self, FrameRead, FrameReader, PeerCred, SessionTrust};
 use crate::sys;
 use serde::Deserialize;
 use serde_json::json;
@@ -135,13 +135,13 @@ struct RegisteredRunner {
     generation: u64,
     cred: PeerCred,
     pidfd: Option<i32>,
-    buffer: Vec<u8>,
+    reader: FrameReader,
 }
 
 struct PendingRunner {
     fd: i32,
     generation: u64,
-    buffer: Vec<u8>,
+    reader: FrameReader,
     deadline: Instant,
     cred: PeerCred,
 }
@@ -629,7 +629,7 @@ impl RunnerServer {
                     self.pending.push(PendingRunner {
                         fd,
                         generation: self.next_generation,
-                        buffer: Vec::new(),
+                        reader: FrameReader::new(MAX_RUNNER_REQUEST_BYTES),
                         deadline: now + self.read_timeout,
                         cred,
                     });
@@ -644,16 +644,13 @@ impl RunnerServer {
         let Some(index) = self.pending.iter().position(|entry| entry.fd == fd) else {
             return;
         };
-        if !read_available(&mut self.pending[index].buffer, fd) {
-            self.close_pending_at(index);
-            return;
-        }
-        let Some(body) = take_frame(&mut self.pending[index].buffer) else {
-            return;
-        };
-        let body = match body {
-            Ok(body) => body,
-            Err(length) => {
+        match self.pending[index].reader.read_available(fd) {
+            FrameRead::NeedMore => return,
+            FrameRead::Eof | FrameRead::Error => {
+                self.close_pending_at(index);
+                return;
+            }
+            FrameRead::Oversized(length) => {
                 let response = RunnerResponse::refused(
                     "",
                     format!("runner request exceeds {MAX_RUNNER_REQUEST_BYTES} bytes"),
@@ -666,8 +663,14 @@ impl RunnerServer {
                 self.reply_pending_at(index, &response, now);
                 return;
             }
+            FrameRead::Complete => {}
+        }
+        let decoded = {
+            let request = decode_request(self.pending[index].reader.body());
+            self.pending[index].reader.finish_frame();
+            request
         };
-        let request = match decode_request(&body) {
+        let request = match decoded {
             Ok(request) => request,
             Err(err) => {
                 let response = RunnerResponse::refused("", err.0.clone());
@@ -718,23 +721,20 @@ impl RunnerServer {
     }
 
     fn read_registered(&mut self, fd: i32, now: Instant, host: &mut dyn RunnerHost) {
-        let Some(registered) = self.registered.as_mut() else {
-            return;
+        let outcome = {
+            let Some(registered) = self.registered.as_mut() else {
+                return;
+            };
+            registered.reader.read_available(fd)
         };
-        if !read_available(&mut registered.buffer, fd) {
-            self.close_registered(host);
-            return;
-        }
-        let Some(body) = take_frame(&mut registered.buffer) else {
-            return;
-        };
-        let (generation, registered_cred) = match self.registered.as_ref() {
-            Some(registered) => (registered.generation, registered.cred),
-            None => return,
-        };
-        let body = match body {
-            Ok(body) => body,
-            Err(length) => {
+        match outcome {
+            FrameRead::NeedMore => return,
+            FrameRead::Eof | FrameRead::Error => {
+                self.close_registered(host);
+                return;
+            }
+            FrameRead::Oversized(length) => {
+                let registered_cred = self.registered.as_ref().map(|registered| registered.cred);
                 self.reply_registered(
                     &RunnerResponse::refused(
                         "",
@@ -745,13 +745,26 @@ impl RunnerServer {
                 log_refused(
                     "oversized frame",
                     Refusal(format!("frame length {length}")),
-                    Some(&registered_cred),
+                    registered_cred.as_ref(),
                 );
                 self.close_registered(host);
                 return;
             }
+            FrameRead::Complete => {}
+        }
+        let decoded = match self.registered.as_mut() {
+            Some(registered) => {
+                let decoded = decode_request(registered.reader.body());
+                registered.reader.finish_frame();
+                decoded
+            }
+            None => return,
         };
-        let request = match decode_request(&body) {
+        let (generation, registered_cred) = match self.registered.as_ref() {
+            Some(registered) => (registered.generation, registered.cred),
+            None => return,
+        };
+        let request = match decoded {
             Ok(request) => request,
             Err(err) => {
                 let response = RunnerResponse::refused("", err.0.clone());
@@ -976,36 +989,6 @@ fn encode_response(response: &RunnerResponse) -> Option<Vec<u8>> {
 fn write_frame(fd: i32, body: &[u8], now: Instant) -> bool {
     let frame = rpc::encode_frame(body);
     rpc::write_all_deadline(fd, &frame, now + rpc::SERVER_WRITE_TIMEOUT).is_ok()
-}
-
-fn read_available(buffer: &mut Vec<u8>, fd: i32) -> bool {
-    let mut chunk = [0u8; 8192];
-    loop {
-        match sys::read_fd(fd, &mut chunk) {
-            Ok(0) => return false,
-            Ok(count) => buffer.extend_from_slice(&chunk[..count]),
-            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => return true,
-            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(_) => return false,
-        }
-    }
-}
-
-fn take_frame(buffer: &mut Vec<u8>) -> Option<Result<Vec<u8>, usize>> {
-    if buffer.len() < 4 {
-        return None;
-    }
-    let length = rpc::frame_length([buffer[0], buffer[1], buffer[2], buffer[3]]);
-    if length > MAX_RUNNER_REQUEST_BYTES {
-        buffer.clear();
-        return Some(Err(length));
-    }
-    if buffer.len() < 4 + length {
-        return None;
-    }
-    let body = buffer[4..4 + length].to_vec();
-    buffer.drain(..4 + length);
-    Some(Ok(body))
 }
 
 fn pidfd_alive(fd: i32) -> bool {

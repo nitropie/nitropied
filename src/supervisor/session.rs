@@ -6,7 +6,6 @@ use super::startup::load_context;
 use super::*;
 use serde::Deserialize;
 
-const CALL_DEADLINE: Duration = Duration::from_secs(30);
 const MAX_REPLY_BYTES: usize = 1 << 20;
 
 pub struct SessionOptions {
@@ -25,7 +24,7 @@ impl SessionOptions {
             ready_timeout: Duration::from_secs(60),
             straggler_wait: Duration::from_secs(3),
             cgroup_procs_file: None,
-            call_deadline: CALL_DEADLINE,
+            call_deadline: protocol::RUNNER_CALL_DEADLINE,
             backoff: BACKOFF_SECONDS.to_vec(),
         }
     }

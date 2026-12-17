@@ -18,7 +18,7 @@ earlier in this order, which is the order measured on the tree:
 
 1. `sys`, `error`, `domain`, `layout`;
 2. `passcode`, `paths`, `lock`, `events`, `proc_source`, `schema_upgrade`,
-   `cgroup`;
+   `cgroup`, `cleanup`;
 3. `bluetooth`, `wifi`;
 4. `protocol`;
 5. `device`, `wipe`;

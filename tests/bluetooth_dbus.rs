@@ -131,11 +131,14 @@ enum Event {
     PairEntered { device: String },
     /// The fake's `Pair` replied.
     PairCompleted { device: String },
+    /// The fake entered `RemoveDevice`, before any hold or error.
+    RemoveDeviceStarted { device: String },
 }
 
 struct Shared {
     model: Mutex<Model>,
     events: Mutex<mpsc::Sender<Event>>,
+    remove_device_release: tokio::sync::Notify,
 }
 
 impl Shared {
@@ -179,6 +182,8 @@ struct Model {
     pair_fail: Option<(String, String)>,
     /// When set, `Pair` holds the reply until the test releases it.
     pair_gate: Option<Arc<tokio::sync::Notify>>,
+    /// When set, `RemoveDevice` for this device path holds its reply.
+    hold_remove_device: Option<String>,
 }
 
 impl Model {
@@ -229,6 +234,7 @@ impl Model {
             remove_error: None,
             pair_fail: None,
             pair_gate: None,
+            hold_remove_device: None,
         }
     }
 }
@@ -533,6 +539,24 @@ impl FakeAdapter {
         #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
         device: ObjectPath<'_>,
     ) -> Result<(), FakeError> {
+        let path = device.as_str().to_string();
+        self.shared.emit(Event::RemoveDeviceStarted {
+            device: path.clone(),
+        });
+        let hold = self
+            .shared
+            .model
+            .lock()
+            .expect("fake model")
+            .hold_remove_device
+            .as_deref()
+            == Some(path.as_str());
+        if hold {
+            let notified = self.shared.remove_device_release.notified();
+            tokio::pin!(notified);
+            let _ = notified.as_mut().enable();
+            notified.await;
+        }
         if let Some((name, message)) = self
             .shared
             .model
@@ -543,7 +567,6 @@ impl FakeAdapter {
         {
             return Err(FakeError::named(&name, &message));
         }
-        let path = device.as_str().to_string();
         let removed = self
             .shared
             .model
@@ -877,6 +900,7 @@ impl FakeBluez {
         let shared = Arc::new(Shared {
             model: Mutex::new(Model::new()),
             events: Mutex::new(events),
+            remove_device_release: tokio::sync::Notify::new(),
         });
         let builder = zbus::blocking::connection::Builder::address(address)
             .expect("private bus address")
@@ -1018,6 +1042,18 @@ impl FakeBluez {
 
     fn set_pair_gate(&self, gate: Option<Arc<tokio::sync::Notify>>) {
         self.shared.model.lock().expect("fake model").pair_gate = gate;
+    }
+
+    fn set_hold_remove_device(&self, device: Option<&str>) {
+        self.shared
+            .model
+            .lock()
+            .expect("fake model")
+            .hold_remove_device = device.map(|device| device.to_string());
+    }
+
+    fn release_remove_device(&self) {
+        self.shared.remove_device_release.notify_waiters();
     }
 
     fn release_name(&self) {
@@ -1512,7 +1548,7 @@ fn handle_request(
         backup_root: Path::new("/tmp"),
         seed_defaults: &[],
         settings_policy: &[],
-        runner: &SystemRunner,
+        runner: &SystemRunner::new(),
         now: NOW,
         bluetooth: handle.as_ref(),
         wifi: &nitropied::wifi::NoWifi,
@@ -2074,8 +2110,29 @@ fn child_exit_stops_discovery_and_closes_pairing() {
     );
 }
 
+fn wipe_serial() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+#[cfg(target_os = "linux")]
+fn cleanup_threads(name: &str) -> usize {
+    let Ok(entries) = std::fs::read_dir("/proc/self/task") else {
+        return 0;
+    };
+    entries
+        .filter_map(|entry| entry.ok())
+        .filter(|entry| {
+            std::fs::read_to_string(entry.path().join("comm"))
+                .map(|text| text.trim() == name)
+                .unwrap_or(false)
+        })
+        .count()
+}
+
 #[test]
 fn factory_reset_removes_devices_and_skips_non_device_children() {
+    let _serial = wipe_serial();
     let mut session = Session::start("wipe");
     let result = clear_all_devices_at(Some(session.address()), Duration::from_secs(10));
     assert!(result.is_ok(), "the wipe failed: {result:?}");
@@ -2111,6 +2168,7 @@ fn factory_reset_removes_devices_and_skips_non_device_children() {
 
 #[test]
 fn factory_reset_treats_a_missing_service_as_an_empty_set() {
+    let _serial = wipe_serial();
     let bus = PrivateBus::start();
     let result = clear_all_devices_at(Some(&bus.address), Duration::from_secs(10));
     assert_eq!(result, Ok(()), "a missing org.bluez is an empty device set");
@@ -2118,6 +2176,7 @@ fn factory_reset_treats_a_missing_service_as_an_empty_set() {
 
 #[test]
 fn factory_reset_fails_closed_on_a_bluez_error() {
+    let _serial = wipe_serial();
     let session = Session::start("wipefail");
     session.fake.set_objects_error(Some((
         "org.bluez.Error.Failed".to_string(),
@@ -2220,4 +2279,108 @@ fn a_stalled_bluez_never_blocks_supervision_or_profile_rpcs() {
                 .iter()
                 .all(|device| device.pending == BluetoothOp::None)
     });
+}
+
+#[test]
+fn wipe_stops_starting_removals_at_the_deadline_and_joins_its_worker() {
+    let _serial = wipe_serial();
+    let mut session = Session::start("wipe-deadline");
+    session.fake.set_hold_remove_device(Some(DEVICE_AA));
+    let started = Instant::now();
+    let error = clear_all_devices_at(Some(session.address()), Duration::from_millis(250))
+        .expect_err("a stalled first removal must time out");
+    let elapsed = started.elapsed();
+    assert!(
+        error.contains("cleanup deadline") && error.contains("removed 0 of 2 devices"),
+        "the partial completion must be reported: {error}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "the wipe was not bounded: {elapsed:?}"
+    );
+    session.drain();
+    assert_eq!(
+        session.event_count(
+            |event| matches!(event, Event::RemoveDeviceStarted { device } if device == DEVICE_AA)
+        ),
+        1,
+        "the first removal started once"
+    );
+    assert_eq!(
+        session.event_count(|event| matches!(event, Event::RemoveDeviceStarted { .. })),
+        1,
+        "no second removal call started before the deadline"
+    );
+    #[cfg(target_os = "linux")]
+    assert_eq!(
+        cleanup_threads("bluetooth-clear"),
+        0,
+        "the timed-out cleanup worker must be joined before returning"
+    );
+    session.fake.release_remove_device();
+    session.wait_until("the released first removal", |session| {
+        session.event_count(|event| {
+            matches!(
+                event,
+                Event::Method { member, detail, .. }
+                    if member == "RemoveDevice" && detail == DEVICE_AA
+            )
+        }) == 1
+    });
+    assert_eq!(
+        session.event_count(|event| matches!(event, Event::RemoveDeviceStarted { .. })),
+        1,
+        "no removal call may start after the timeout"
+    );
+    assert!(!session.fake.has_device(DEVICE_AA));
+    assert!(session.fake.has_device(DEVICE_BB));
+}
+
+#[test]
+fn wipe_reports_partial_device_completion_and_starts_no_more_calls() {
+    let _serial = wipe_serial();
+    let mut session = Session::start("wipe-partial");
+    session.fake.set_hold_remove_device(Some(DEVICE_BB));
+    let started = Instant::now();
+    let error = clear_all_devices_at(Some(session.address()), Duration::from_millis(250))
+        .expect_err("a stalled second removal must time out");
+    assert!(started.elapsed() < Duration::from_secs(3));
+    assert!(
+        error.contains("cleanup deadline") && error.contains("removed 1 of 2 devices"),
+        "the partial completion must be reported: {error}"
+    );
+    session.drain();
+    assert_eq!(
+        session.event_count(|event| matches!(event, Event::RemoveDeviceStarted { .. })),
+        2,
+        "the first removal completed and the second started once"
+    );
+    assert_eq!(
+        session.event_count(|event| matches!(
+            event,
+            Event::Method { member, detail, .. }
+                if member == "RemoveDevice" && detail == DEVICE_AA
+        )),
+        1
+    );
+    assert!(!session.fake.has_device(DEVICE_AA));
+    assert!(session.fake.has_device(DEVICE_BB));
+    #[cfg(target_os = "linux")]
+    assert_eq!(cleanup_threads("bluetooth-clear"), 0);
+    session.fake.release_remove_device();
+    session.wait_until("the released second removal", |session| {
+        session.event_count(|event| {
+            matches!(
+                event,
+                Event::Method { member, detail, .. }
+                    if member == "RemoveDevice" && detail == DEVICE_BB
+            )
+        }) == 1
+    });
+    assert_eq!(
+        session.event_count(|event| matches!(event, Event::RemoveDeviceStarted { .. })),
+        2,
+        "the stalled removal must not be retried after the deadline"
+    );
+    assert!(!session.fake.has_device(DEVICE_BB));
 }

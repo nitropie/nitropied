@@ -397,6 +397,27 @@ pub struct RpcPayload {
     pub passphrase: Option<crate::wifi::Secret>,
 }
 
+/// The passcode, guest-passcode and passphrase fields are the request's owned
+/// credentials. Dropping an [`RpcRequest`] overwrites those live heap buffers
+/// with zeros via `sys::scrub_optional_string` and `Secret::drop`, on every
+/// path including decode failures and normal handler completion. This covers
+/// only the owned fields and frame buffers the daemon controls; it does not
+/// claim to erase copies made transiently by serde, the kernel, zbus or the
+/// allocator before they were freed (see `sys::zeroize_volatile`).
+impl RpcPayload {
+    pub(crate) fn scrub_credentials(&mut self) {
+        sys::scrub_optional_string(&mut self.passcode);
+        sys::scrub_optional_string(&mut self.guest_passcode);
+        drop(self.passphrase.take());
+    }
+}
+
+impl Drop for RpcRequest {
+    fn drop(&mut self) {
+        self.payload.scrub_credentials();
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DeviceSetting {

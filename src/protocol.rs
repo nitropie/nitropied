@@ -12,6 +12,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 pub const STATE_SCHEMA: &str = "nitropie.profile-session-state";
 pub const LAST_SCHEMA: &str = "nitropie.profile-last";
@@ -22,6 +23,9 @@ pub const VERSION: u32 = 1;
 pub const SWITCH_EXIT: i32 = 42;
 pub const MAX_REQUEST_BYTES: usize = 4096;
 pub const MAX_READY_BYTES: usize = 256;
+/// The session process's maximum wait for any daemon runner call. Factory
+/// reset hardware cleanup reserves its reply/persistence margin inside this.
+pub const RUNNER_CALL_DEADLINE: Duration = Duration::from_secs(30);
 pub const PHASES: [&str; 6] = [
     "stopped",
     "starting",
@@ -219,6 +223,16 @@ pub struct ActionRequest {
     pub power_action: Option<String>,
     #[serde(default)]
     pub role: Option<String>,
+}
+
+/// The owned passcode fields are scrubbed when the request is dropped, whether
+/// validation refused it or the action completed. See `sys::zeroize_volatile`
+/// for the limits of the guarantee.
+impl Drop for ActionRequest {
+    fn drop(&mut self) {
+        sys::scrub_optional_string(&mut self.passcode);
+        sys::scrub_optional_string(&mut self.guest_passcode);
+    }
 }
 
 #[derive(Debug, Clone)]

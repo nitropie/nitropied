@@ -1,5 +1,23 @@
-use super::write_json_document;
+use super::{scrub_optional_string, scrub_string, write_json_document, zeroize_volatile};
 use std::io::{self, Write};
+
+#[test]
+fn secret_buffers_are_zeroed_volatilely() {
+    let mut bytes = b"correct horse battery".to_vec();
+    zeroize_volatile(&mut bytes);
+    assert!(
+        bytes.iter().all(|byte| *byte == 0),
+        "every byte must be overwritten"
+    );
+
+    let mut credential = String::from("123456");
+    scrub_string(&mut credential);
+    assert!(credential.is_empty(), "the credential is cleared");
+
+    let mut optional = Some(String::from("654321"));
+    scrub_optional_string(&mut optional);
+    assert_eq!(optional, None, "the optional credential is cleared");
+}
 
 #[derive(Default)]
 struct RecordingWriter {

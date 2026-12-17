@@ -125,7 +125,7 @@ impl Supervisor {
             user_count: 0,
             allow_guest: false,
             allow_self_signup: false,
-            runner: Box::new(system_ops::SystemRunner),
+            runner: Box::new(system_ops::SystemRunner::new()),
             lock,
             boot_id: String::new(),
             last,

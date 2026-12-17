@@ -7,9 +7,9 @@
 //! pipe; every runner state change stays on the loop.
 
 use super::{
-    authenticate_with_main, encode_response, log_refused, pidfd_alive, write_frame,
+    authenticate_with_main, encode_response, log_refused, pidfd_alive, write_frame, FrameReader,
     RegisteredRunner, RunnerHost, RunnerRequest, RunnerResponse, RunnerServer, LOOKUP_COOLDOWN,
-    MAIN_PID_TIMEOUT,
+    MAIN_PID_TIMEOUT, MAX_RUNNER_REQUEST_BYTES,
 };
 use crate::error::Refusal;
 use crate::proc_source::MainPidSource;
@@ -336,7 +336,7 @@ impl RunnerServer {
             generation: pending.generation,
             cred: pending.cred,
             pidfd,
-            buffer: Vec::new(),
+            reader: FrameReader::new(MAX_RUNNER_REQUEST_BYTES),
         });
     }
 

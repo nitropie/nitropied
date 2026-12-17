@@ -7,6 +7,8 @@
 //! validation and error text. The async wpa_supplicant worker that feeds it
 //! lives in a later slice.
 
+mod bus;
+mod cleanup;
 pub(crate) mod core;
 pub mod state;
 pub mod worker;
@@ -16,7 +18,8 @@ pub use state::{
     WifiState,
 };
 
+pub use cleanup::clear_all_networks_at;
 pub use worker::{
-    clear_all_networks_at, Ipv4Resolver, NoWifi, Secret, SnapshotSink, WifiCommand, WifiControl,
-    WifiHandle, WifiWorker, MAX_COMMANDS,
+    Ipv4Resolver, NoWifi, Secret, SnapshotSink, WifiCommand, WifiControl, WifiHandle, WifiWorker,
+    MAX_COMMANDS,
 };
