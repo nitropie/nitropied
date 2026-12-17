@@ -1002,3 +1002,149 @@ fn child_exit_stops_discovery_and_closes_pairing() {
         "an idle adapter needs no stop-discovery"
     );
 }
+
+#[cfg(target_os = "linux")]
+struct WildcardSessionFacts;
+
+#[cfg(target_os = "linux")]
+impl crate::proc_source::ProcFacts for WildcardSessionFacts {
+    fn cgroup_text(&self, pid: i32) -> Result<String, Refusal> {
+        if pid == 1 {
+            Ok("0::/init.scope".to_string())
+        } else {
+            Ok(format!("0::{TEST_SESSION_CGROUP}/{pid}"))
+        }
+    }
+
+    fn ppid(&self, _pid: i32) -> Result<i32, Refusal> {
+        Ok(1)
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn install_wildcard_runner(
+    supervisor: &mut Supervisor,
+    main: Vec<Result<i32, Refusal>>,
+) -> std::path::PathBuf {
+    supervisor.session_runner = None;
+    let trust = rpc::SessionTrust {
+        daemon_uid: sys::geteuid(),
+        session_uid: TEST_SESSION_UID,
+        session_cgroup: Some(TEST_SESSION_CGROUP.to_string()),
+    };
+    let (main_pid, _calls) = crate::runner::fakes::FakeMainPid::counted(main);
+    let server = runner::RunnerServer::bind_with(
+        &supervisor.ctx.session_root,
+        (sys::geteuid(), sys::getegid()),
+        "es-de.service",
+        &trust,
+        Box::new(main_pid),
+        Box::new(WildcardSessionFacts),
+        Box::new(crate::runner::fakes::FakePeerCred::new(vec![
+            rpc::PeerCred {
+                uid: TEST_SESSION_UID,
+                gid: sys::getegid(),
+                pid: TEST_MAIN_PID,
+            },
+        ])),
+        Box::new(NoPidfd),
+        Duration::from_secs(2),
+    )
+    .expect("runner server");
+    let path = server.path().to_path_buf();
+    supervisor.session_runner = Some(server);
+    path
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn daemon_and_runner_recover_an_interrupted_factory_wipe_to_onboarding() {
+    let tag = "clrjoin";
+    let root = std::env::temp_dir().join(format!("nitropied-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    for name in ["L", "P", "R", "B"] {
+        std::fs::create_dir_all(root.join(name)).expect("root");
+    }
+    std::fs::create_dir_all(root.join("L/media")).expect("media");
+    std::fs::create_dir_all(root.join("L/roms")).expect("roms");
+    let onboarding_file = root.join("onboarding-env");
+    let script = format!(
+        "eval \"printf 'READY %s chooser\\n' \\\"\\$NITROPIE_SESSION_NONCE\\\" >&\\$NITROPIE_READY_FD\"; printf '%s' \"$NITROPIE_ONBOARDING\" > '{}'; exit 0",
+        onboarding_file.display()
+    );
+    let config = serde_json::json!({
+        "apiVersion": config::API_VERSION,
+        "kind": config::KIND,
+        "metadata": {"name": tag},
+        "spec": {
+            "libraryRoot": root.join("L").to_string_lossy(),
+            "profilesRoot": root.join("P").to_string_lossy(),
+            "sessionRoot": root.join("R").to_string_lossy(),
+            "backupRoot": root.join("B").to_string_lossy(),
+            "exec": ["/bin/sh", "-c", script],
+            "migratorExec": "/bin/true",
+            "mediaRoot": root.join("L/media").to_string_lossy(),
+            "romsRoot": root.join("L/roms").to_string_lossy(),
+            "settingsPolicy": [],
+            "seedDefaults": [],
+            "templates": []
+        }
+    });
+    let config_path = root.join("profile-config.json");
+    std::fs::write(&config_path, serde_json::to_vec(&config).expect("config"))
+        .expect("write config");
+    let ctx = super::startup::load_context(&config_path.to_string_lossy()).expect("context");
+    std::fs::create_dir_all(ctx.derived.chooser_home()).expect("chooser home");
+    std::fs::write(ctx.derived.settings_bundle_path(), b"{}").expect("bundle");
+    let db = ctx.derived.device_db_path();
+    crate::device::Device::create(&db, &[], &[], "2026-12-01T00:00:00Z").expect("database");
+    let marker = rusqlite::Connection::open(&db).expect("marker connection");
+    marker
+        .execute(
+            "INSERT INTO device_state (key, value_text) VALUES (?1, ?2)",
+            rusqlite::params![crate::device::PENDING_WIPE_KEY, "factory-reset"],
+        )
+        .expect("set pending wipe marker");
+    drop(marker);
+    drop(ctx);
+
+    let mut opts = super::options::empty_options();
+    opts.config_file = config_path.to_string_lossy().to_string();
+    opts.runner_socket = true;
+    opts.session_uid = Some(TEST_SESSION_UID);
+    opts.session_cgroup = Some(TEST_SESSION_CGROUP.to_string());
+    let mut supervisor = Supervisor::new(opts).expect("supervisor");
+    install_wildcard_runner(&mut supervisor, vec![Ok(TEST_MAIN_PID); 32]);
+    assert!(supervisor.pending_wipe_set().expect("marker"));
+
+    let mut session_opts = SessionOptions::new(config_path.to_string_lossy().to_string());
+    session_opts.ready_timeout = Duration::from_secs(5);
+    session_opts.straggler_wait = Duration::from_millis(200);
+    session_opts.call_deadline = Duration::from_secs(5);
+    session_opts.backoff = vec![0.01];
+    let handle = std::thread::spawn(move || run_session(session_opts));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !handle.is_finished() {
+        assert!(Instant::now() < deadline, "session did not finish");
+        let _ = supervisor.daemon_step(Instant::now()).expect("daemon step");
+    }
+    let code = handle
+        .join()
+        .expect("session thread")
+        .expect("session result");
+    assert_eq!(code, 0);
+    let device = crate::device::Device::open(&db).expect("reopen database");
+    assert_eq!(
+        device.pending_wipe().expect("marker"),
+        None,
+        "the cleanup acknowledgement must clear the pending wipe marker"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&onboarding_file).expect("onboarding ran"),
+        "1",
+        "the recovered session must reach onboarding"
+    );
+    supervisor.shutdown_daemon().expect("shutdown");
+    drop(supervisor);
+    let _ = std::fs::remove_dir_all(&root);
+}

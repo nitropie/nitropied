@@ -74,6 +74,8 @@ struct NextWire {
     guest_gate: Option<GuestGateWire>,
     notice: Option<String>,
     cleanup_paths: Vec<PathBuf>,
+    #[serde(default)]
+    cleanup_required: bool,
 }
 
 #[derive(Deserialize)]
@@ -85,6 +87,8 @@ struct ExitedWire {
     exit_code: Option<i32>,
     backoff_seconds: f64,
     cleanup_paths: Vec<PathBuf>,
+    #[serde(default)]
+    cleanup_required: bool,
 }
 
 enum LinkError {
@@ -542,8 +546,9 @@ fn acknowledge_cleanup(
     ctx: &Context,
     link: &mut DaemonLink,
     paths: &[PathBuf],
+    cleanup_required: bool,
 ) -> Result<(), SessionError> {
-    if paths.is_empty() {
+    if !cleanup_required && paths.is_empty() {
         return Ok(());
     }
     execute_cleanup(ctx, paths)?;
@@ -666,8 +671,8 @@ fn run_connection(
             json!({"route": next.route.as_ref().map(|route| route.kind.as_str()), "notice": next.notice.is_some(), "cleanupPaths": next.cleanup_paths.len()}),
         );
         let cleanup = next.cleanup_paths.clone();
-        acknowledge_cleanup(ctx, link, &cleanup)?;
-        if next.route.is_none() && cleanup.is_empty() {
+        acknowledge_cleanup(ctx, link, &cleanup, next.cleanup_required)?;
+        if next.route.is_none() && !next.cleanup_required && cleanup.is_empty() {
             return Err(
                 Refusal("the daemon returned neither a route nor cleanup".to_string()).into(),
             );
@@ -751,7 +756,7 @@ fn run_connection(
                 "ready": end.ready,
             }),
         );
-        acknowledge_cleanup(ctx, link, &reply.cleanup_paths)?;
+        acknowledge_cleanup(ctx, link, &reply.cleanup_paths, reply.cleanup_required)?;
         if end.signalled {
             return Ok(0);
         }

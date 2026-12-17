@@ -220,7 +220,7 @@ impl Supervisor {
             .map(|state| state.phase)
             .unwrap_or_else(|| "stopped".to_string());
         let marker = self.pending_wipe_set()?;
-        let cleanup = self.deliver_cleanup(marker)?;
+        let (cleanup, cleanup_required) = self.deliver_cleanup(marker)?;
         Ok(json!({
             "phase": phase,
             "route": route.as_ref().map(route_json),
@@ -228,6 +228,7 @@ impl Supervisor {
             "exitCode": exit_code,
             "backoffSeconds": backoff,
             "cleanupPaths": cleanup,
+            "cleanupRequired": cleanup_required,
         }))
     }
 

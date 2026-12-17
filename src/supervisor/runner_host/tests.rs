@@ -483,6 +483,7 @@ fn session_next_issues_a_plan_with_the_route_nonce_and_gates() {
     assert_eq!(plan.nonce, nonce);
     assert_eq!(plan.source, id);
     assert_eq!(value["cleanupPaths"], serde_json::json!([]));
+    assert_eq!(value["cleanupRequired"], serde_json::json!(false));
     drop(supervisor);
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -511,6 +512,7 @@ fn marker_set_returns_cleanup_only_and_drops_the_plan() {
         assert!(value[key].is_null(), "{key} must be null under the marker");
     }
     assert_eq!(value["cleanupPaths"], runner_cleanup_paths(&supervisor));
+    assert_eq!(value["cleanupRequired"], serde_json::json!(true));
     assert!(supervisor.plan.is_none());
     assert_eq!(runner_roots_snapshot(&root), before);
     drop(supervisor);
@@ -1130,6 +1132,7 @@ fn session_child_exited_delete_user_defers_the_profile_tree() {
         exited["cleanupPaths"],
         serde_json::json!([tree.to_string_lossy()])
     );
+    assert_eq!(exited["cleanupRequired"], serde_json::json!(true));
     assert!(tree.exists());
     assert_eq!(supervisor.deferred_cleanup, vec![tree.clone()]);
     supervisor.session_cleanup_done().expect("cleanup done");
@@ -1156,6 +1159,7 @@ fn deferred_factory_cleanup_queues_runner_paths_and_keeps_the_marker() {
     let next = supervisor.session_next().expect("next under the marker");
     assert!(next["route"].is_null());
     assert!(next["sessionNonce"].is_null());
+    assert_eq!(next["cleanupRequired"], serde_json::json!(true));
     let listed: Vec<String> = next["cleanupPaths"]
         .as_array()
         .expect("cleanup paths")
@@ -1272,4 +1276,142 @@ fn runner_disconnect_cleanup_clears_live_closes_subscribers_and_stops_bluetooth_
         2,
         "a second cleanup must not issue the Bluetooth commands again"
     );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn interrupted_empty_cleanup_clears_the_marker_on_ack_and_reaches_onboarding_after_restart() {
+    let (mut supervisor, root) = temp_supervisor_with("clrempty", true);
+    set_marker(&root);
+    let next = supervisor
+        .session_next()
+        .expect("cleanup-only for empty roots");
+    assert!(next["route"].is_null());
+    assert_eq!(next["cleanupPaths"], serde_json::json!([]));
+    assert_eq!(next["cleanupRequired"], serde_json::json!(true));
+    assert!(supervisor.pending_wipe_set().expect("marker"));
+    drop(supervisor);
+
+    let mut reopened = supervisor_at(&root, "clrempty");
+    assert!(reopened.pending_wipe_set().expect("marker survived"));
+    let again = reopened.session_next().expect("still requires cleanup");
+    assert!(again["route"].is_null());
+    assert_eq!(again["cleanupPaths"], serde_json::json!([]));
+    assert_eq!(again["cleanupRequired"], serde_json::json!(true));
+    assert_eq!(
+        reopened.session_cleanup_done().expect("ack clears"),
+        serde_json::json!({"cleared": true})
+    );
+    assert!(!reopened.pending_wipe_set().expect("marker cleared"));
+    assert_eq!(
+        reopened
+            .session_cleanup_done()
+            .expect("duplicate ack is idempotent"),
+        serde_json::json!({"cleared": true})
+    );
+    let onboarding = reopened.session_next().expect("onboarding route");
+    assert_eq!(
+        onboarding["route"],
+        serde_json::json!({"kind": "onboarding"})
+    );
+    assert_eq!(onboarding["cleanupPaths"], serde_json::json!([]));
+    assert_eq!(onboarding["cleanupRequired"], serde_json::json!(false));
+    drop(reopened);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn failed_runner_cleanup_enumeration_keeps_the_marker_and_records_no_delivery() {
+    let (mut supervisor, root) = temp_supervisor_with("clrenum", true);
+    set_marker(&root);
+    let profiles = supervisor.ctx.derived.profiles_root.clone();
+    std::fs::remove_dir_all(&profiles).expect("remove profiles root");
+    std::fs::write(&profiles, b"not a directory").expect("replace profiles root");
+    let error = supervisor
+        .session_next()
+        .expect_err("enumeration must fail");
+    assert!(
+        error.0.contains("cannot list"),
+        "unexpected enumeration refusal: {}",
+        error.0
+    );
+    assert!(supervisor.delivered.is_none(), "no delivery was recorded");
+    assert!(supervisor.pending_wipe_set().expect("marker preserved"));
+    assert_eq!(
+        supervisor.session_cleanup_done().expect("nothing to ack"),
+        serde_json::json!({"cleared": true})
+    );
+    assert!(supervisor.pending_wipe_set().expect("marker still set"));
+
+    let _ = std::fs::remove_file(&profiles);
+    std::fs::create_dir_all(&profiles).expect("restore profiles root");
+    let retry = supervisor.session_next().expect("retry succeeds");
+    assert_eq!(retry["cleanupPaths"], serde_json::json!([]));
+    assert_eq!(retry["cleanupRequired"], serde_json::json!(true));
+    supervisor.session_cleanup_done().expect("ack clears");
+    assert!(!supervisor.pending_wipe_set().expect("marker cleared"));
+    drop(supervisor);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn partial_cleanup_after_restart_lists_only_the_remaining_paths() {
+    let (mut supervisor, root) = temp_supervisor_with("clrpart", true);
+    set_marker(&root);
+    let gone = supervisor.ctx.derived.profiles_root.join("gone");
+    let keep = supervisor.ctx.derived.backup_root.join("keep");
+    std::fs::create_dir_all(&gone).expect("profile tree");
+    std::fs::create_dir_all(&keep).expect("backup tree");
+    let first = supervisor.session_next().expect("first cleanup delivery");
+    assert_eq!(first["cleanupRequired"], serde_json::json!(true));
+    let listed: Vec<String> = first["cleanupPaths"]
+        .as_array()
+        .expect("paths")
+        .iter()
+        .map(|value| value.as_str().expect("path").to_string())
+        .collect();
+    assert!(listed.contains(&gone.to_string_lossy().to_string()));
+    assert!(listed.contains(&keep.to_string_lossy().to_string()));
+    std::fs::remove_dir_all(&gone).expect("partial deletion");
+    drop(supervisor);
+
+    let mut reopened = supervisor_at(&root, "clrpart");
+    let second = reopened.session_next().expect("remaining cleanup delivery");
+    assert_eq!(second["cleanupRequired"], serde_json::json!(true));
+    assert_eq!(
+        second["cleanupPaths"],
+        serde_json::json!([keep.to_string_lossy()])
+    );
+    assert!(reopened.pending_wipe_set().expect("marker still set"));
+    reopened.session_cleanup_done().expect("ack clears");
+    assert!(!reopened.pending_wipe_set().expect("marker cleared"));
+    drop(reopened);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn child_exit_under_the_marker_requires_cleanup_even_with_empty_roots() {
+    let (mut supervisor, root) = temp_supervisor_with("clrexit", true);
+    set_marker(&root);
+    supervisor.live = live_authority_for(&Route::Chooser, 5151, NONCE);
+    supervisor.ready_nonce = Some(NONCE.to_string());
+    let exited = supervisor
+        .session_child_exited(exit_report(5151, 0, None, true, false))
+        .expect("child exit");
+    assert_eq!(exited["cleanupPaths"], serde_json::json!([]));
+    assert_eq!(exited["cleanupRequired"], serde_json::json!(true));
+    assert!(supervisor.pending_wipe_set().expect("marker still set"));
+    supervisor.session_cleanup_done().expect("ack clears");
+    assert!(!supervisor.pending_wipe_set().expect("marker cleared"));
+    assert_eq!(
+        supervisor
+            .session_cleanup_done()
+            .expect("duplicate ack is idempotent"),
+        serde_json::json!({"cleared": true})
+    );
+    drop(supervisor);
+    let _ = std::fs::remove_dir_all(&root);
 }

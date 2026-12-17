@@ -252,3 +252,165 @@ fn pending_wipe_is_read_from_the_database_every_call() {
     assert_eq!(reader.pending_wipe().expect("fourth read"), None);
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn a_busy_reader_blocks_the_checkpoint_and_preserves_committed_wal_data() {
+    let root = scratch("reset-busy-reader");
+    let path = Device::path_for(&root);
+    Device::create(&path, &[seed("Theme", "string", "old")], &[], NOW).expect("old database");
+    let configured = Device::open(&path).expect("configure WAL");
+    drop(configured);
+    let reader =
+        Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_WRITE).expect("reader");
+    reader.execute_batch("BEGIN").expect("reader snapshot");
+    let before: String = reader
+        .query_row(
+            "SELECT value_text FROM global_settings WHERE scope = 'defaults' AND key = 'Theme'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("old snapshot value");
+    assert_eq!(before, "old");
+    let writer =
+        Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_WRITE).expect("writer");
+    writer
+        .execute(
+            "UPDATE global_settings SET value_text = ?1 WHERE scope = 'defaults' AND key = 'Theme'",
+            params!["latest"],
+        )
+        .expect("commit latest");
+    let snapshot: String = reader
+        .query_row(
+            "SELECT value_text FROM global_settings WHERE scope = 'defaults' AND key = 'Theme'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("reader snapshot value");
+    assert_eq!(snapshot, "old", "the reader keeps its old snapshot");
+
+    let error = Device::reset_to_factory(
+        &path,
+        &[seed("Theme", "string", "factory")],
+        NOW,
+        Some("factory-reset"),
+    )
+    .expect_err("a busy checkpoint must fail closed");
+    assert_eq!(
+        error.0,
+        format!("cannot checkpoint {}: database is locked", path.display())
+    );
+    assert!(
+        reset_temp_files(&root).is_empty(),
+        "the failed reset leaves no temp behind"
+    );
+
+    let preserved = Device::open(&path).expect("reopen the preserved database");
+    assert_eq!(
+        preserved.settings(SCOPE_DEFAULTS).expect("settings")[0].value_text,
+        "latest",
+        "the latest committed WAL data must survive the failed reset"
+    );
+    assert_eq!(preserved.pending_wipe().expect("marker"), None);
+    drop(preserved);
+
+    reader.execute_batch("ROLLBACK").expect("release reader");
+    drop(reader);
+    drop(writer);
+    Device::reset_to_factory(
+        &path,
+        &[seed("Theme", "string", "factory")],
+        NOW,
+        Some("factory-reset"),
+    )
+    .expect("retry succeeds after the reader closes");
+    let factory = Device::open(&path).expect("factory database");
+    assert_eq!(
+        factory.settings(SCOPE_DEFAULTS).expect("settings")[0].value_text,
+        "factory"
+    );
+    assert_eq!(
+        factory.pending_wipe().expect("marker"),
+        Some("factory-reset".to_string())
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn checkpointed_wal_data_survives_faults_around_unlink_and_rename() {
+    for injected in [
+        ResetStep::AfterCheckpoint,
+        ResetStep::AfterUnlink,
+        ResetStep::AfterRename,
+    ] {
+        let base = scratch(&format!("reset-wal-fault-{injected:?}"));
+        let source_root = base.join("source");
+        std::fs::create_dir_all(&source_root).expect("source root");
+        let source = Device::path_for(&source_root);
+        Device::create(&source, &[seed("Theme", "string", "old")], &[], NOW).expect("old database");
+        let configured = Device::open(&source).expect("configure WAL");
+        drop(configured);
+        let writer = Connection::open_with_flags(&source, OpenFlags::SQLITE_OPEN_READ_WRITE)
+            .expect("writer");
+        writer
+            .execute(
+                "UPDATE global_settings SET value_text = ?1 WHERE scope = 'defaults' AND key = 'Theme'",
+                params!["latest"],
+            )
+            .expect("commit latest into the WAL");
+        let target_root = base.join("target");
+        std::fs::create_dir_all(&target_root).expect("target root");
+        let path = Device::path_for(&target_root);
+        std::fs::copy(&source, &path).expect("copy database");
+        std::fs::copy(
+            source.with_file_name("device.db-wal"),
+            path.with_file_name("device.db-wal"),
+        )
+        .expect("copy wal");
+        std::fs::copy(
+            source.with_file_name("device.db-shm"),
+            path.with_file_name("device.db-shm"),
+        )
+        .expect("copy shm");
+        drop(writer);
+
+        let result = Device::reset_to_factory_with(
+            &path,
+            &[seed("Theme", "string", "factory")],
+            NOW,
+            Some("factory-reset"),
+            |step| {
+                if step == injected {
+                    Err(Refusal("injected reset fault".to_string()))
+                } else {
+                    Ok(())
+                }
+            },
+        );
+        assert!(result.is_err(), "{injected:?} must fail");
+        assert!(
+            reset_temp_files(&target_root).is_empty(),
+            "{injected:?} leaves no reset temp behind"
+        );
+        let device = Device::open(&path).expect("database opens");
+        if injected == ResetStep::AfterRename {
+            assert_eq!(
+                device.settings(SCOPE_DEFAULTS).expect("settings")[0].value_text,
+                "factory",
+                "{injected:?} publishes the complete factory database"
+            );
+            assert_eq!(
+                device.pending_wipe().expect("marker"),
+                Some("factory-reset".to_string()),
+                "{injected:?} keeps the pending marker"
+            );
+        } else {
+            assert_eq!(
+                device.settings(SCOPE_DEFAULTS).expect("settings")[0].value_text,
+                "latest",
+                "{injected:?} preserves the checkpointed committed WAL data"
+            );
+            assert_eq!(device.pending_wipe().expect("marker"), None);
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}

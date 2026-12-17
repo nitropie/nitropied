@@ -1,6 +1,6 @@
-use super::schema::{create_at, PENDING_WIPE_KEY, WAL_CHECKPOINT_SQL};
+use super::read_string;
+use super::schema::{create_at, JOURNAL_DELETE_SQL, PENDING_WIPE_KEY, WAL_CHECKPOINT_SQL};
 use super::Device;
-use super::{ignore_row, read_string};
 use crate::domain::SettingValue;
 use crate::error::Refusal;
 use crate::layout::FILE_NAME;
@@ -79,6 +79,16 @@ pub fn cleanup_stale_reset_files(session_root: &Path) -> Result<usize, Refusal> 
 pub(super) const DEVICE_STATE_VALUE_SQL: &str =
     "SELECT value_text FROM device_state WHERE key = ?1";
 pub(super) const DELETE_DEVICE_STATE_SQL: &str = "DELETE FROM device_state WHERE key = ?1";
+pub(super) const LOCKING_MODE_EXCLUSIVE_SQL: &str = "PRAGMA locking_mode = EXCLUSIVE";
+
+#[cfg(test)]
+const RESET_BUSY_TIMEOUT: Duration = Duration::from_millis(100);
+#[cfg(not(test))]
+const RESET_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+
+fn read_checkpoint_result(row: &rusqlite::Row<'_>) -> rusqlite::Result<(i64, i64, i64)> {
+    Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+}
 
 impl Device {
     /// Replaces the device database with a fresh factory database carrying the
@@ -114,9 +124,42 @@ impl Device {
 
             let old = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)
                 .map_err(|err| Refusal(format!("cannot open {}: {err}", path.display())))?;
-            old.busy_timeout(Duration::from_secs(5))
+            old.busy_timeout(RESET_BUSY_TIMEOUT)
                 .map_err(|err| Refusal(format!("cannot configure {}: {err}", path.display())))?;
-            let _ = old.query_row(WAL_CHECKPOINT_SQL, [], ignore_row);
+            let locking: String = old
+                .query_row(LOCKING_MODE_EXCLUSIVE_SQL, [], read_string)
+                .map_err(|err| {
+                    Refusal(format!("cannot lock {} exclusively: {err}", path.display()))
+                })?;
+            if !locking.eq_ignore_ascii_case("exclusive") {
+                return Err(Refusal(format!(
+                    "{} did not enter exclusive locking mode (got {locking:?})",
+                    path.display()
+                )));
+            }
+            let (busy, log, checkpointed): (i64, i64, i64) = old
+                .query_row(WAL_CHECKPOINT_SQL, [], read_checkpoint_result)
+                .map_err(|err| Refusal(format!("cannot checkpoint {}: {err}", path.display())))?;
+            if busy != 0 || !(log == -1 || checkpointed == log) {
+                return Err(Refusal(format!(
+                    "cannot checkpoint {} completely: busy={busy}, log={log}, checkpointed={checkpointed}",
+                    path.display()
+                )));
+            }
+            let mode: String =
+                old.query_row(JOURNAL_DELETE_SQL, [], read_string)
+                    .map_err(|err| {
+                        Refusal(format!(
+                            "cannot close the journal on {}: {err}",
+                            path.display()
+                        ))
+                    })?;
+            if !mode.eq_ignore_ascii_case("delete") {
+                return Err(Refusal(format!(
+                    "{} journal did not close (got {mode:?})",
+                    path.display()
+                )));
+            }
             drop(old);
             fault(ResetStep::AfterCheckpoint)?;
 

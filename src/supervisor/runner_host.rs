@@ -27,7 +27,10 @@ fn cleanup_runner_channel(
 }
 
 impl Supervisor {
-    pub(super) fn deliver_cleanup(&mut self, marker: bool) -> Result<Vec<PathBuf>, Refusal> {
+    pub(super) fn deliver_cleanup(
+        &mut self,
+        marker: bool,
+    ) -> Result<(Vec<PathBuf>, bool), Refusal> {
         let mut paths = if marker {
             crate::wipe::runner_paths(
                 &self.ctx.derived.runtime_root,
@@ -42,11 +45,16 @@ impl Supervisor {
                 paths.push(path.clone());
             }
         }
-        self.delivered = Some(DeliveredCleanup {
-            queued: self.deferred_cleanup.clone(),
-            marker,
-        });
-        Ok(paths)
+        let cleanup_required = marker || !paths.is_empty();
+        self.delivered = if cleanup_required {
+            Some(DeliveredCleanup {
+                queued: self.deferred_cleanup.clone(),
+                marker,
+            })
+        } else {
+            None
+        };
+        Ok((paths, cleanup_required))
     }
 
     pub(super) fn pending_wipe_set(&self) -> Result<bool, Refusal> {
@@ -93,8 +101,8 @@ impl runner::RunnerHost for Supervisor {
         }
         if self.pending_wipe_set()? {
             self.plan = None;
-            let cleanup = self.deliver_cleanup(true)?;
-            return Ok(session_result_json(None, None, cleanup));
+            let (cleanup, cleanup_required) = self.deliver_cleanup(true)?;
+            return Ok(session_result_json(None, None, cleanup, cleanup_required));
         }
         self.plan = None;
         let route = match self.next_route.clone() {
@@ -139,8 +147,13 @@ impl runner::RunnerHost for Supervisor {
         );
         self.plan = Some(issued);
         self.ready_nonce = None;
-        let cleanup = self.deliver_cleanup(false)?;
-        Ok(session_result_json(Some((&route, &plan)), notice, cleanup))
+        let (cleanup, cleanup_required) = self.deliver_cleanup(false)?;
+        Ok(session_result_json(
+            Some((&route, &plan)),
+            notice,
+            cleanup,
+            cleanup_required,
+        ))
     }
 
     fn session_child_started(
@@ -353,6 +366,7 @@ fn session_result_json(
     route: Option<(&Route, &SessionPlan)>,
     notice: Option<String>,
     cleanup: Vec<PathBuf>,
+    cleanup_required: bool,
 ) -> serde_json::Value {
     let Some((route, plan)) = route else {
         return json!({
@@ -365,6 +379,7 @@ fn session_result_json(
             "guestGate": null,
             "notice": notice,
             "cleanupPaths": cleanup,
+            "cleanupRequired": cleanup_required,
         });
     };
     let profile = plan.profile.as_ref();
@@ -384,6 +399,7 @@ fn session_result_json(
         })),
         "notice": notice,
         "cleanupPaths": cleanup,
+        "cleanupRequired": cleanup_required,
     })
 }
 

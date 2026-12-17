@@ -854,3 +854,177 @@ fn runner_never_writes_the_daemon_owned_session_files() {
         );
     }
 }
+
+#[test]
+fn runner_acknowledges_cleanup_required_with_empty_paths_and_reaches_onboarding() {
+    let fixture = Fixture::new("clreq", READY_THEN_EXIT);
+    let mut cleanup_only = chooser_next();
+    cleanup_only["route"] = serde_json::Value::Null;
+    cleanup_only["sessionNonce"] = serde_json::Value::Null;
+    cleanup_only["cleanupRequired"] = json!(true);
+    let mut onboarding = chooser_next();
+    onboarding["route"] = json!({"kind": "onboarding"});
+    onboarding["cleanupRequired"] = json!(false);
+    let daemon = FakeDaemon::start(
+        &fixture.socket,
+        vec![
+            ok(json!({})),
+            ok(cleanup_only),
+            ok(json!({"cleared": true})),
+            ok(onboarding),
+            ok(json!({"live": true})),
+            ok(json!({"phase": "onboarding"})),
+            ok(quit_reply()),
+        ],
+    );
+    fixture.run(&fixture.options()).expect("session");
+    let log = daemon.finish();
+    assert_eq!(
+        actions(&log),
+        [
+            "session-register",
+            "session-next",
+            "session-cleanup-done",
+            "session-next",
+            "session-child-started",
+            "session-child-ready",
+            "session-child-exited"
+        ]
+    );
+    assert_eq!(log[2]["payload"], json!({}));
+    assert_eq!(log[4]["payload"]["source"], protocol::ONBOARDING_SOURCE);
+}
+
+#[test]
+fn runner_acknowledges_cleanup_required_with_empty_paths_after_exit() {
+    let fixture = Fixture::new("clrexit", READY_THEN_EXIT);
+    let mut exit_reply = quit_reply();
+    exit_reply["cleanupRequired"] = json!(true);
+    let daemon = FakeDaemon::start(
+        &fixture.socket,
+        vec![
+            ok(json!({})),
+            ok(chooser_next()),
+            ok(json!({"live": true})),
+            ok(json!({"phase": "chooser"})),
+            ok(exit_reply),
+            ok(json!({"cleared": true})),
+        ],
+    );
+    fixture.run(&fixture.options()).expect("session");
+    let log = daemon.finish();
+    assert_eq!(
+        actions(&log),
+        [
+            "session-register",
+            "session-next",
+            "session-child-started",
+            "session-child-ready",
+            "session-child-exited",
+            "session-cleanup-done"
+        ]
+    );
+}
+
+#[test]
+fn runner_skips_cleanup_when_cleanup_required_is_false_and_paths_are_empty() {
+    let fixture = Fixture::new("clrfalse", READY_THEN_EXIT);
+    let mut next = chooser_next();
+    next["cleanupRequired"] = json!(false);
+    let daemon = FakeDaemon::start(
+        &fixture.socket,
+        vec![
+            ok(json!({})),
+            ok(next),
+            ok(json!({"live": true})),
+            ok(json!({"phase": "chooser"})),
+            ok(quit_reply()),
+        ],
+    );
+    fixture.run(&fixture.options()).expect("session");
+    let log = daemon.finish();
+    assert_eq!(
+        actions(&log),
+        [
+            "session-register",
+            "session-next",
+            "session-child-started",
+            "session-child-ready",
+            "session-child-exited"
+        ]
+    );
+}
+
+#[test]
+fn runner_refuses_explicit_false_cleanup_required_without_route_or_paths() {
+    let fixture = Fixture::new("refuse-next-false", READY_THEN_EXIT);
+    let next = json!({
+        "route": null, "profileEntry": null, "sessionNonce": null, "role": null,
+        "mustSetPassword": null, "kioskGate": null, "guestGate": null,
+        "notice": null, "cleanupPaths": [], "cleanupRequired": false,
+    });
+    let daemon = FakeDaemon::start(&fixture.socket, vec![ok(json!({})), ok(next)]);
+    let error = fixture.run(&fixture.options()).expect_err("refused");
+    assert_eq!(error.0, "the daemon returned neither a route nor cleanup");
+    let log = daemon.finish();
+    assert_eq!(actions(&log), ["session-register", "session-next"]);
+}
+
+#[test]
+fn runner_reconnects_after_interrupted_cleanup_and_reaches_onboarding() {
+    let fixture = Fixture::new("cleanup-reconnect", READY_THEN_EXIT);
+    let tree = fixture.root.join("P").join("interrupted-tree");
+    std::fs::create_dir_all(tree.join("home")).expect("tree");
+    std::fs::write(tree.join("home/leftover"), b"x").expect("file");
+    let mut cleanup_only = chooser_next();
+    cleanup_only["route"] = serde_json::Value::Null;
+    cleanup_only["sessionNonce"] = serde_json::Value::Null;
+    cleanup_only["cleanupPaths"] = json!([tree.to_string_lossy()]);
+    cleanup_only["cleanupRequired"] = json!(true);
+    let mut empty_cleanup = chooser_next();
+    empty_cleanup["route"] = serde_json::Value::Null;
+    empty_cleanup["sessionNonce"] = serde_json::Value::Null;
+    empty_cleanup["cleanupRequired"] = json!(true);
+    let mut onboarding = chooser_next();
+    onboarding["route"] = json!({"kind": "onboarding"});
+    let daemon = FakeDaemon::start_connections(
+        &fixture.socket,
+        vec![
+            vec![ok(json!({})), ok(cleanup_only)],
+            vec![
+                ok(json!({})),
+                ok(empty_cleanup),
+                ok(json!({"cleared": true})),
+                ok(onboarding),
+                ok(json!({"live": true})),
+                ok(json!({"phase": "onboarding"})),
+                ok(quit_reply()),
+            ],
+        ],
+    );
+    let mut opts = fixture.options();
+    opts.backoff = vec![0.01];
+    let code = fixture.serve(&opts).expect("session reconnects");
+    assert_eq!(code, 0);
+    let log = daemon.finish();
+    assert_eq!(
+        actions(&log),
+        [
+            "session-register",
+            "session-next",
+            "session-register",
+            "session-next",
+            "session-cleanup-done",
+            "session-next",
+            "session-child-started",
+            "session-child-ready",
+            "session-child-exited"
+        ]
+    );
+    assert!(!tree.exists(), "the first cleanup removed the tree");
+    assert_eq!(
+        log[6]["payload"]["source"],
+        protocol::ONBOARDING_SOURCE,
+        "the restarted daemon reaches onboarding after the cleanup ack"
+    );
+}

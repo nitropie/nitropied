@@ -1,4 +1,4 @@
-use super::reset::{DELETE_DEVICE_STATE_SQL, DEVICE_STATE_VALUE_SQL};
+use super::reset::{DELETE_DEVICE_STATE_SQL, DEVICE_STATE_VALUE_SQL, LOCKING_MODE_EXCLUSIVE_SQL};
 use super::schema::{
     INSERT_DEVICE_STATE_SQL, INTEGRITY_CHECK_SQL, JOURNAL_DELETE_SQL, JOURNAL_WAL_SQL,
     VACUUM_INTO_SQL, WAL_CHECKPOINT_SQL,
@@ -43,6 +43,7 @@ const INVENTORY: &[SqlConst] = &[
     SqlConst { name: "SCOPE_HEAD_COUNT_SQL", file: "mod.rs", class: SqlClass::Prepared, sql: SCOPE_HEAD_COUNT_SQL, reason: "" },
     SqlConst { name: "DEVICE_STATE_VALUE_SQL", file: "reset.rs", class: SqlClass::Prepared, sql: DEVICE_STATE_VALUE_SQL, reason: "" },
     SqlConst { name: "DELETE_DEVICE_STATE_SQL", file: "reset.rs", class: SqlClass::Prepared, sql: DELETE_DEVICE_STATE_SQL, reason: "" },
+    SqlConst { name: "LOCKING_MODE_EXCLUSIVE_SQL", file: "reset.rs", class: SqlClass::Prepared, sql: LOCKING_MODE_EXCLUSIVE_SQL, reason: "" },
     SqlConst {
         name: "SCHEMA_SQL",
         file: "schema.rs",
