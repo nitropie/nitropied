@@ -2,7 +2,7 @@
   "available": true,
   "powered": true,
   "adapterPath": "/org/bluez/hci0",
-  "adapterName": "amalthea",
+  "adapterName": "fixture-device",
   "adapterAddress": "10:20:30:40:50:60",
   "discovering": false,
   "lastError": "",

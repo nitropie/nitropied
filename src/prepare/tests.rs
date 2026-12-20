@@ -15,7 +15,7 @@ fn daemon_roots_accept_the_shared_session_group() {
     let config = serde_json::json!({
         "apiVersion": "nitropie.sh/v1alpha1",
         "kind": "ProfileConfig",
-        "metadata": {"name": "amalthea"},
+        "metadata": {"name": "fixture-device"},
         "spec": {
             "libraryRoot": library,
             "profilesRoot": profiles,
@@ -68,7 +68,7 @@ fn run_derived_creates_no_phase1_files() {
     let config = serde_json::json!({
         "apiVersion": "nitropie.sh/v1alpha1",
         "kind": "ProfileConfig",
-        "metadata": {"name": "amalthea"},
+        "metadata": {"name": "fixture-device"},
         "spec": {
             "libraryRoot": library,
             "profilesRoot": profiles,
@@ -134,7 +134,7 @@ fn a_template_token_is_materialized_with_the_profile_root() {
     let config = serde_json::json!({
         "apiVersion": "nitropie.sh/v1alpha1",
         "kind": "ProfileConfig",
-        "metadata": {"name": "amalthea"},
+        "metadata": {"name": "fixture-device"},
         "spec": {
             "libraryRoot": library,
             "profilesRoot": profiles,

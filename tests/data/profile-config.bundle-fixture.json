@@ -2,7 +2,7 @@
   "apiVersion": "nitropie.sh/v1alpha1",
   "kind": "ProfileConfig",
   "metadata": {
-    "name": "amalthea"
+    "name": "fixture-device"
   },
   "spec": {
     "libraryRoot": "/var/lib/nitropie/library",

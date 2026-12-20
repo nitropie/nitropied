@@ -414,7 +414,7 @@ mod tests {
         serde_json::to_vec(&serde_json::json!({
             "apiVersion": "nitropie.sh/v1alpha1",
             "kind": "ProfileConfig",
-            "metadata": {"name": "amalthea"},
+            "metadata": {"name": "fixture-device"},
             "spec": {
                 "libraryRoot": root.join("library").to_string_lossy(),
                 "profilesRoot": root.join("profiles").to_string_lossy(),

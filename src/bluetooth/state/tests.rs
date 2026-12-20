@@ -14,8 +14,8 @@ fn text(value: &str) -> BluetoothPropertyValue {
 fn adapter_properties(discovering: bool) -> BluetoothProperties {
     [
         ("Address".to_string(), text("10:20:30:40:50:60")),
-        ("Name".to_string(), text("amalthea")),
-        ("Alias".to_string(), text("amalthea")),
+        ("Name".to_string(), text("fixture-device")),
+        ("Alias".to_string(), text("fixture-device")),
         ("Powered".to_string(), BluetoothPropertyValue::Bool(true)),
         (
             "Discovering".to_string(),
@@ -86,7 +86,7 @@ fn adapter_state_comes_from_the_managed_objects() {
     assert!(snapshot.powered);
     assert!(!snapshot.discovering);
     assert_eq!(snapshot.adapter_path, ADAPTER_PATH);
-    assert_eq!(snapshot.adapter_name, "amalthea");
+    assert_eq!(snapshot.adapter_name, "fixture-device");
     assert_eq!(snapshot.adapter_address, "10:20:30:40:50:60");
     assert_eq!(snapshot.sequence, 7);
     assert!(snapshot.devices.is_empty());
@@ -595,7 +595,7 @@ fn golden_snapshot() -> BluetoothSnapshot {
         available: true,
         powered: true,
         adapter_path: "/org/bluez/hci0".to_string(),
-        adapter_name: "amalthea".to_string(),
+        adapter_name: "fixture-device".to_string(),
         adapter_address: "10:20:30:40:50:60".to_string(),
         discovering: false,
         last_error: String::new(),

@@ -29,7 +29,7 @@ fn config() -> Value {
     json!({
         "apiVersion": API_VERSION,
         "kind": KIND,
-        "metadata": { "name": "amalthea" },
+        "metadata": { "name": "fixture-device" },
         "spec": {
             "libraryRoot": "/var/lib/nitropie/library",
             "profilesRoot": "/var/lib/nitropie/profiles",
@@ -678,7 +678,7 @@ fn real_config_bundle() {
     let out = std::env::var("NITROPIE_REAL_OUT").expect("NITROPIE_REAL_OUT");
     let raw = std::fs::read(&config_path).expect("read the real config");
     let mut derived = Derived::from_json(&raw).expect("the real config must be valid");
-    // The ignored test exercises the real amalthea configuration with a
+    // The ignored test exercises the real configuration with a
     // seeded fixture user set, because the real device owns its users.
     let raw_users = std::env::var("NITROPIE_REAL_USERS_JSON")
         .expect("NITROPIE_REAL_USERS_JSON must carry the fixture users");
