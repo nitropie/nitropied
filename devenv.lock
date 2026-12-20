@@ -122,11 +122,11 @@
         ]
       },
       "locked": {
-        "lastModified": 1797250578,
-        "narHash": "sha256-B8gu86uRjpdJqZrPw/cofpxYyGXBrPRjarJPz91EF7g=",
+        "lastModified": 1797757716,
+        "narHash": "sha256-qa7v+Xrdd9AvGsml7VXdmzZNsJ/UJJgAaapNT4lBMwY=",
         "owner": "nitropie",
         "repo": "devenv",
-        "rev": "5aba9202988f686000b9a790cbbfd9d799933273",
+        "rev": "1fd188dfeb6f056c41203e74effec3940a460ced",
         "type": "github"
       },
       "original": {
