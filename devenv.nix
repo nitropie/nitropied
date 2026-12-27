@@ -4,6 +4,10 @@
   bikeshed,
   ...
 }:
+let
+  beadContentPattern = "bad-penguin-[A-Za-z0-9][A-Za-z0-9._-]*|(?<![\\w:])\\((?:[a-z]{2,}[0-9][a-z0-9]*|[a-z]*[0-9][a-z0-9]*[a-z][a-z0-9]*|[a-z]{2,3}(?=\\.[1-9][0-9]*(?:\\.|\\))))(?:\\.[0-9][a-z0-9]*)+\\)";
+  beadPathPattern = "bad-penguin-[A-Za-z0-9][A-Za-z0-9._-]*|(?<![A-Za-z0-9])(?:[a-z]{2,}[0-9][a-z0-9]*|[a-z]*[0-9][a-z0-9]*[a-z][a-z0-9]*)\\.[0-9]+[a-z0-9]*(?![A-Za-z0-9])";
+in
 {
   imports = [
     bikeshed.devenvModules.recommended
@@ -23,10 +27,6 @@
       excludes = [ "^man/" ];
       skipPrefixes = [ "man/" ];
     };
-    checkBeadRefs = {
-      excludes = [ "^man/" ];
-      excludePrefixes = [ "man/" ];
-    };
   };
 
   scripts.check-nix-boundary.exec = ''
@@ -37,18 +37,40 @@
     fi
   '';
 
-  git-hooks.hooks.check-nix-boundary = {
-    enable = true;
-    entry = "check-nix-boundary";
-    pass_filenames = false;
-    files = "^(src|tests|man)/";
-    excludes = [ "^src/nixconfig/" ];
+  git-hooks.hooks = {
+    check-nix-boundary = {
+      enable = true;
+      entry = "check-nix-boundary";
+      pass_filenames = false;
+      files = "^(src|tests|man)/";
+      excludes = [ "^src/nixconfig/" ];
+    };
+    "check-bead-refs" = {
+      enable = true;
+      entry = beadContentPattern;
+      language = "pygrep";
+      pass_filenames = true;
+      types = [ "text" ];
+      files = "\\.(rs|c|cc|cpp|cxx|h|hh|hpp|py|nix|sh|bash|zsh|json)$";
+      excludes = [
+        "^deps/"
+        "^man/"
+      ];
+    };
+    "check-bead-paths" = {
+      enable = true;
+      entry = "bead identifiers are not allowed in file or directory names";
+      language = "fail";
+      pass_filenames = true;
+      files = beadPathPattern;
+      excludes = [ "^deps/" ];
+    };
   };
 
   enterTest = ''
     set -euo pipefail
     check-comments --all
-    check-bead-refs --all
+    prek run check-bead-refs check-bead-paths --all-files
     check-nix-boundary
     cargo test
     cargo build --release
