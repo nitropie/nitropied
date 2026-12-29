@@ -27,6 +27,9 @@ pub const DEFAULT_SESSION_UNIT: &str = "es-de.service";
 const MAX_PENDING_RUNNERS: usize = 8;
 const MAX_ACCEPTS_PER_PASS: usize = 4;
 const LOOKUP_COOLDOWN: Duration = Duration::from_millis(100);
+/// The refusal text for a unit systemd has not given a MainPID yet. The runner
+/// retries through this window at start-up, so it is not logged as a refusal.
+const NO_MAIN_PID: &str = "the session unit has no MainPID";
 
 /// The kernel peer credentials of an accepted socket. Tests inject them so the
 /// socket tests can exercise pids and uids that the test process does not own.
@@ -83,7 +86,7 @@ async fn systemd_main_pid(unit: &str) -> Result<i32, Refusal> {
         .await
         .map_err(|err| Refusal(format!("cannot read the session unit MainPID: {err}")))?;
     if pid == 0 {
-        return Err(Refusal("the session unit has no MainPID".to_string()));
+        return Err(Refusal(NO_MAIN_PID.to_string()));
     }
     Ok(pid as i32)
 }
@@ -185,6 +188,7 @@ pub struct RunnerServer {
     read_timeout: Duration,
     cooldown_until: Option<Instant>,
     failed_attempts: u64,
+    main_pid_wait_noticed: bool,
     next_generation: u64,
     lookup: Option<InFlightLookup>,
     worker_busy: bool,
@@ -311,7 +315,7 @@ fn authenticate_with_main(
     check_peer_uid(cred, trust)?;
     let main = main?;
     if main == 0 {
-        return Err(Refusal("the session unit has no MainPID".to_string()));
+        return Err(Refusal(NO_MAIN_PID.to_string()));
     }
     if cred.pid != main {
         return Err(Refusal(
@@ -433,6 +437,7 @@ impl RunnerServer {
             read_timeout,
             cooldown_until: None,
             failed_attempts: 0,
+            main_pid_wait_noticed: false,
             next_generation: 0,
             lookup: None,
             worker_busy: false,
@@ -874,7 +879,6 @@ impl RunnerServer {
         match self.cooldown_until {
             Some(until) if now < until => {
                 self.failed_attempts += 1;
-                self.cooldown_until = Some(now + LOOKUP_COOLDOWN);
                 true
             }
             Some(_) => {

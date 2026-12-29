@@ -2604,3 +2604,152 @@ fn a_slow_partial_pending_connection_does_not_starve_a_register() {
     sys::close(slow);
     sys::close(fast);
 }
+
+fn register_at(fixture: &mut SocketFixture, id: char, now: Instant) -> serde_json::Value {
+    let fd = fixture.connect();
+    fixture.pump_at(now);
+    send(
+        fd,
+        &request(
+            "session-register",
+            &format!("{id}123456789abcdef0123456789abcdef"),
+        ),
+    );
+    fixture.pump_at_settled(now);
+    let response = receive(fd);
+    sys::close(fd);
+    response
+}
+
+#[test]
+fn retries_before_the_main_pid_exists_wait_without_refusals_and_a_bounded_lookup_rate() {
+    let no_main = || Err(Refusal(NO_MAIN_PID.to_string()));
+    let creds = vec![cred(SESSION_UID, MAIN_PID); 8];
+    let mut fixture = SocketFixture::new(
+        creds,
+        vec![no_main(), Ok(0), no_main(), Ok(MAIN_PID)],
+        happy_proc(MAIN_PID),
+    );
+    let base = Instant::now();
+    let step = Duration::from_millis(50);
+    let mut waiting = 0;
+    let mut cooling = 0;
+    let mut registered_at = None;
+    for attempt in 0u32..8 {
+        let id = char::from_digit(attempt, 16).expect("hex attempt id");
+        let response = register_at(&mut fixture, id, base + step * attempt);
+        if response["status"] == "ok" {
+            registered_at = Some(attempt);
+            break;
+        }
+        assert_eq!(response["status"], "refused");
+        match error_of(&response) {
+            "the session unit is starting; try again" => waiting += 1,
+            "runner authentication is cooling down; try again" => cooling += 1,
+            other => panic!("attempt {attempt}: unexpected refusal {other:?}"),
+        }
+        assert!(
+            fixture.server.main_pid_wait_noticed,
+            "the start-up wait is noticed once, not as a refusal"
+        );
+    }
+    assert_eq!(
+        registered_at,
+        Some(6),
+        "the retry after the last window reaches a fresh lookup"
+    );
+    assert_eq!(waiting, 3, "one waiting reply per lookup window");
+    assert_eq!(cooling, 3, "the retries between lookups are cooled down");
+    assert_eq!(
+        fixture.main_calls(),
+        4,
+        "one lookup per cooldown window, not one per attempt"
+    );
+    assert_eq!(
+        fixture.server.failed_attempts, 3,
+        "only the cooled-down attempts count; a start-up wait is not a refusal"
+    );
+    assert!(fixture.server.registered());
+    assert!(!fixture.server.main_pid_wait_noticed);
+    assert!(fixture.server.cooldown_until.is_none());
+}
+
+#[test]
+fn a_cooled_down_attempt_does_not_extend_the_window() {
+    let base = Instant::now();
+    let mut fixture = SocketFixture::new(
+        vec![cred(SESSION_UID, MAIN_PID); 3],
+        vec![Err(Refusal(NO_MAIN_PID.to_string())), Ok(MAIN_PID)],
+        happy_proc(MAIN_PID),
+    );
+    register_at(&mut fixture, 'a', base);
+    let until = fixture
+        .server
+        .cooldown_until
+        .expect("the lookup cools down");
+    assert_eq!(until, base + LOOKUP_COOLDOWN);
+    let cooled = register_at(&mut fixture, 'b', base + LOOKUP_COOLDOWN / 2);
+    assert!(error_of(&cooled).contains("cooling down"), "{cooled:?}");
+    assert_eq!(fixture.server.cooldown_until, Some(until));
+    assert_eq!(fixture.main_calls(), 1);
+    assert_eq!(register_at(&mut fixture, 'c', until)["status"], "ok");
+    assert_eq!(fixture.main_calls(), 2);
+}
+
+#[test]
+fn genuine_authentication_failures_still_refuse_and_count() {
+    let outside_proc = FakeProc::new()
+        .cgroup(MAIN_PID, &outside(MAIN_PID))
+        .ppid(MAIN_PID, 1)
+        .cgroup(1, "0::/init.scope");
+    let inside_parent = FakeProc::new()
+        .cgroup(MAIN_PID, &inside(MAIN_PID))
+        .ppid(MAIN_PID, 777)
+        .cgroup(777, &inside(777));
+    let scenarios: Vec<(&str, PeerCred, Result<i32, Refusal>, FakeProc)> = vec![
+        (
+            "pid is not the MainPID",
+            cred(SESSION_UID, 6666),
+            Ok(MAIN_PID),
+            happy_proc(6666),
+        ),
+        (
+            "peer outside the session cgroup",
+            cred(SESSION_UID, MAIN_PID),
+            Ok(MAIN_PID),
+            outside_proc,
+        ),
+        (
+            "parent inside the session cgroup",
+            cred(SESSION_UID, MAIN_PID),
+            Ok(MAIN_PID),
+            inside_parent,
+        ),
+        (
+            "unreadable /proc",
+            cred(SESSION_UID, MAIN_PID),
+            Ok(MAIN_PID),
+            FakeProc::new(),
+        ),
+        (
+            "MainPID lookup failure",
+            cred(SESSION_UID, MAIN_PID),
+            Err(Refusal("the bus is unavailable".to_string())),
+            happy_proc(MAIN_PID),
+        ),
+    ];
+    for (name, peer, main, facts) in scenarios {
+        let mut fixture = SocketFixture::new(vec![peer], vec![main], facts);
+        let response = register_at(&mut fixture, 'a', Instant::now());
+        assert_eq!(response["status"], "refused", "{name}");
+        assert_eq!(
+            error_of(&response),
+            "runner authentication failed",
+            "{name}"
+        );
+        assert_eq!(fixture.server.failed_attempts, 1, "{name}");
+        assert!(!fixture.server.main_pid_wait_noticed, "{name}");
+        assert!(fixture.server.cooldown_until.is_some(), "{name}");
+        assert!(!fixture.server.registered(), "{name}");
+    }
+}

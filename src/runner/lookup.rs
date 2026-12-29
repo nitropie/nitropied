@@ -9,7 +9,7 @@
 use super::{
     authenticate_with_main, encode_response, log_refused, pidfd_alive, write_frame, FrameReader,
     RegisteredRunner, RunnerHost, RunnerRequest, RunnerResponse, RunnerServer, LOOKUP_COOLDOWN,
-    MAIN_PID_TIMEOUT, MAX_RUNNER_REQUEST_BYTES,
+    MAIN_PID_TIMEOUT, MAX_RUNNER_REQUEST_BYTES, NO_MAIN_PID,
 };
 use crate::error::Refusal;
 use crate::proc_source::MainPidSource;
@@ -301,6 +301,7 @@ impl RunnerServer {
             return;
         }
         self.cooldown_until = None;
+        self.main_pid_wait_noticed = false;
         let pidfd = self.pidfd.open(cred.pid);
         if let Some(pidfd) = pidfd {
             if !pidfd_alive(pidfd) {
@@ -348,13 +349,35 @@ impl RunnerServer {
         now: Instant,
     ) {
         let cred = self.pending[index].cred;
-        self.failed_attempts += 1;
         self.cooldown_until = Some(now + LOOKUP_COOLDOWN);
+        if err.0 == NO_MAIN_PID {
+            self.note_main_pid_wait(&cred);
+            self.reply_pending_at(
+                index,
+                &RunnerResponse::refused(request_id, "the session unit is starting; try again"),
+                now,
+            );
+            return;
+        }
+        self.failed_attempts += 1;
         log_refused("register", err, Some(&cred));
         self.reply_pending_at(
             index,
             &RunnerResponse::refused(request_id, "runner authentication failed"),
             now,
+        );
+    }
+
+    /// Logs the start-up wait once, as an event of its own, until a runner
+    /// registers. It is not a refusal, so it stays out of `runner-refused`.
+    fn note_main_pid_wait(&mut self, cred: &PeerCred) {
+        if self.main_pid_wait_noticed {
+            return;
+        }
+        self.main_pid_wait_noticed = true;
+        crate::events::log_event(
+            "runner-waiting",
+            json!({"reason": NO_MAIN_PID, "pid": cred.pid, "uid": cred.uid}),
         );
     }
 
