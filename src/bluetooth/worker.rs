@@ -19,11 +19,12 @@ use crate::bluetooth::state::{
     BluetoothDevice, BluetoothOp, BluetoothProperties, BluetoothPropertyValue, BluetoothSnapshot,
     BluetoothState,
 };
+pub use crate::cleanup::ShutdownOutcome;
+use crate::cleanup::{StopSignal, WorkerThread, WORKER_DROP_GRACE};
 use crate::sys::log_event;
 use std::collections::BTreeMap;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, RwLock};
-use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use zbus::zvariant;
@@ -32,6 +33,10 @@ use zbus::zvariant;
 pub const MAX_COMMANDS: usize = 32;
 /// Every bus call is bounded; a stalled daemon surfaces as an error.
 pub const DBUS_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How long the worker's teardown may spend on the bus once it was told to
+/// stop; it is shorter than the grace period a drop waits for the thread.
+const TEARDOWN_BUDGET: Duration = Duration::from_millis(500);
 
 pub const AGENT_PATH: &str = "/org/nitropie/BluetoothAgent";
 pub const PAIRABLE_TIMEOUT: u32 = 180;
@@ -133,10 +138,11 @@ impl BluetoothControl for BluetoothHandle {
     }
 }
 
-/// Owns the worker thread. Dropping the sender ends the loop and the thread.
+/// Owns the worker thread. Dropping the worker requests a stop and waits a
+/// bounded time for the thread; see [`BluetoothWorker::shutdown_bounded`].
 pub struct BluetoothWorker {
     handle: Option<Arc<BluetoothHandle>>,
-    thread: Option<JoinHandle<()>>,
+    thread: Option<WorkerThread>,
 }
 
 impl BluetoothWorker {
@@ -154,18 +160,9 @@ impl BluetoothWorker {
             commands,
             snapshots: Arc::clone(&snapshots),
         });
-        let thread = std::thread::Builder::new()
-            .name("bluetooth-worker".to_string())
-            .spawn(move || {
-                let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                else {
-                    return;
-                };
-                runtime.block_on(run_worker(sink, snapshots, receiver, bus_address));
-            })
-            .ok();
+        let thread = WorkerThread::spawn("bluetooth-worker", "Bluetooth", move |stop| {
+            run_worker(sink, snapshots, receiver, bus_address, stop)
+        });
         Self {
             handle: Some(handle),
             thread,
@@ -175,16 +172,24 @@ impl BluetoothWorker {
     pub fn handle(&self) -> Option<Arc<BluetoothHandle>> {
         self.handle.as_ref().map(Arc::clone)
     }
+
+    /// Stops the worker: cancels its startup calls, its loop and the command or
+    /// signal in progress, runs a short teardown, and waits up to `grace` for
+    /// the thread. A clone of the handle that outlives the worker does not keep
+    /// the thread running. Past the grace period the thread is detached and
+    /// `TimedOut` is returned; later calls repeat the first outcome.
+    pub fn shutdown_bounded(&mut self, grace: Duration) -> ShutdownOutcome {
+        self.handle.take();
+        match self.thread.as_mut() {
+            Some(thread) => thread.shutdown_bounded(grace),
+            None => ShutdownOutcome::Stopped,
+        }
+    }
 }
 
 impl Drop for BluetoothWorker {
-    /// Every sender has to be gone before the loop can end: this one first,
-    /// then the supervisor's clone, which the field order guarantees.
     fn drop(&mut self) {
-        self.handle.take();
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
+        self.shutdown_bounded(WORKER_DROP_GRACE);
     }
 }
 
@@ -223,7 +228,8 @@ pub fn agent_rejected() -> &'static str {
     "org.bluez.Error.Rejected"
 }
 
-/// Serves the commands and the bus signals until the command channel closes.
+/// Serves the commands and the bus signals until the command channel closes or
+/// a stop is requested.
 ///
 /// Without a bus there is nothing to serve: the worker keeps draining the
 /// commands so the senders see a running worker, and publishes nothing. The
@@ -235,15 +241,23 @@ async fn run_worker<S: SnapshotSink>(
     snapshots: Arc<RwLock<Arc<BluetoothSnapshot>>>,
     mut commands: mpsc::Receiver<BluetoothCommand>,
     bus_address: Option<String>,
+    mut stop: StopSignal,
 ) {
-    let connection =
-        match tokio::time::timeout(DBUS_TIMEOUT, connect_bus(bus_address.as_deref())).await {
-            Ok(Ok(connection)) => connection,
-            _ => {
-                while commands.recv().await.is_some() {}
-                return;
+    let connect = tokio::time::timeout(DBUS_TIMEOUT, connect_bus(bus_address.as_deref()));
+    let connection = match stop.until(connect).await {
+        None => return,
+        Some(Ok(Ok(connection))) => connection,
+        Some(_) => loop {
+            tokio::select! {
+                () = stop.requested() => return,
+                command = commands.recv() => {
+                    if command.is_none() {
+                        return;
+                    }
+                }
             }
-        };
+        },
+    };
 
     let mut worker = Worker {
         state: BluetoothState::new(),
@@ -263,29 +277,28 @@ async fn run_worker<S: SnapshotSink>(
     let mut signals = Signals::new(&worker.connection);
 
     worker.publish();
-    if let Err(error) = Signals::add_matches(&worker.connection).await {
-        worker.set_error(&error);
-    }
-    if let Err(error) = worker.attach_agent().await {
-        worker.set_error(&error);
-    }
-    worker.enumerate().await;
-
-    loop {
-        tokio::select! {
-            command = commands.recv() => {
-                let Some(command) = command else { break };
-                worker.handle_command(command).await;
-            }
-            message = signals.next() => {
-                if let Some(message) = message {
-                    worker.handle_signal(message).await;
+    if stop.until(worker.start()).await.is_some() {
+        loop {
+            tokio::select! {
+                () = stop.requested() => break,
+                command = commands.recv() => {
+                    let Some(command) = command else { break };
+                    if stop.until(worker.handle_command(command)).await.is_none() {
+                        break;
+                    }
+                }
+                message = signals.next() => {
+                    if let Some(message) = message {
+                        if stop.until(worker.handle_signal(message)).await.is_none() {
+                            break;
+                        }
+                    }
                 }
             }
         }
     }
 
-    worker.shutdown().await;
+    let _ = tokio::time::timeout(TEARDOWN_BUDGET, worker.shutdown()).await;
 }
 
 /// A tiny stream adapter so the worker does not depend on `futures-util`.
@@ -490,6 +503,17 @@ impl<S: SnapshotSink> Worker<S> {
             .map_err(|_| "the Bluetooth service did not answer".to_string())?
             .map_err(|error| bus_error_text(&error))?;
         Ok(convert_objects(objects))
+    }
+
+    /// The startup sequence: the match rules, the agent and the enumeration.
+    async fn start(&mut self) {
+        if let Err(error) = Signals::add_matches(&self.connection).await {
+            self.set_error(&error);
+        }
+        if let Err(error) = self.attach_agent().await {
+            self.set_error(&error);
+        }
+        self.enumerate().await;
     }
 
     async fn attach_agent(&mut self) -> Result<(), String> {

@@ -16,6 +16,8 @@ use super::bus::connect_bus;
 use super::cleanup::clear_all_networks_until;
 use super::rfkill::{Rfkill, RfkillDrain, RFKILL_PATH};
 use super::types::{Ipv4Resolver, SnapshotSink, WifiCommand, WifiControl};
+pub use crate::cleanup::ShutdownOutcome;
+use crate::cleanup::{StopSignal, WorkerThread, WORKER_DROP_GRACE};
 use crate::sys::log_event;
 use crate::wifi::core::{
     Call, Core, CoreEvent, Effect, PskValue, ReplyValue, SignalEvent, Token, WifiProperties,
@@ -26,7 +28,6 @@ use crate::wifi::state::WifiSnapshot;
 use std::collections::{BTreeMap, HashMap};
 use std::pin::Pin;
 use std::sync::{Arc, RwLock};
-use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use zbus::zvariant;
@@ -86,10 +87,11 @@ impl WifiControl for WifiHandle {
     }
 }
 
-/// Owns the worker thread. Dropping the sender ends the loop and the thread.
+/// Owns the worker thread. Dropping the worker requests a stop and waits a
+/// bounded time for the thread; see [`WifiWorker::shutdown_bounded`].
 pub struct WifiWorker {
     handle: Option<Arc<WifiHandle>>,
-    thread: Option<JoinHandle<()>>,
+    thread: Option<WorkerThread>,
 }
 
 impl WifiWorker {
@@ -112,25 +114,17 @@ impl WifiWorker {
         let rfkill_path = rfkill_path.unwrap_or_else(|| RFKILL_PATH.to_string());
         let resolver = ipv4_resolver.unwrap_or_else(|| Arc::new(SystemIpv4));
 
-        let thread = std::thread::Builder::new()
-            .name("wifi-worker".to_string())
-            .spawn(move || {
-                let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                else {
-                    return;
-                };
-                runtime.block_on(run_worker(
-                    sink,
-                    snapshots,
-                    receiver,
-                    bus_address,
-                    rfkill_path,
-                    resolver,
-                ));
-            })
-            .ok();
+        let thread = WorkerThread::spawn("wifi-worker", "Wi-Fi", move |stop| {
+            run_worker(
+                sink,
+                snapshots,
+                receiver,
+                bus_address,
+                rfkill_path,
+                resolver,
+                stop,
+            )
+        });
 
         Self {
             handle: Some(handle),
@@ -141,14 +135,24 @@ impl WifiWorker {
     pub fn handle(&self) -> Option<Arc<WifiHandle>> {
         self.handle.as_ref().map(Arc::clone)
     }
+
+    /// Stops the worker: cancels its startup calls and its loop, and waits up
+    /// to `grace` for the thread. A clone of the handle that outlives the
+    /// worker does not keep the thread running. Past the grace period the
+    /// thread is detached and `TimedOut` is returned; later calls repeat the
+    /// first outcome.
+    pub fn shutdown_bounded(&mut self, grace: Duration) -> ShutdownOutcome {
+        self.handle.take();
+        match self.thread.as_mut() {
+            Some(thread) => thread.shutdown_bounded(grace),
+            None => ShutdownOutcome::Stopped,
+        }
+    }
 }
 
 impl Drop for WifiWorker {
     fn drop(&mut self) {
-        self.handle.take();
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
+        self.shutdown_bounded(WORKER_DROP_GRACE);
     }
 }
 
@@ -674,19 +678,21 @@ async fn run_worker<S: SnapshotSink>(
     bus_address: Option<String>,
     rfkill_path: String,
     resolver: Arc<dyn Ipv4Resolver>,
+    mut stop: StopSignal,
 ) {
-    let connection =
-        match tokio::time::timeout(DBUS_TIMEOUT, connect_bus(bus_address.as_deref())).await {
-            Ok(Ok(connection)) => Some(connection),
-            Ok(Err(error)) => {
-                log_event("wifi-connect", &error);
-                None
-            }
-            Err(_) => {
-                log_event("wifi-connect", SERVICE_NO_ANSWER);
-                None
-            }
-        };
+    let connect = tokio::time::timeout(DBUS_TIMEOUT, connect_bus(bus_address.as_deref()));
+    let connection = match stop.until(connect).await {
+        None => return,
+        Some(Ok(Ok(connection))) => Some(connection),
+        Some(Ok(Err(error))) => {
+            log_event("wifi-connect", &error);
+            None
+        }
+        Some(Err(_)) => {
+            log_event("wifi-connect", SERVICE_NO_ANSWER);
+            None
+        }
+    };
 
     let rfkill = Rfkill::open(&rfkill_path);
     if rfkill.is_none() {
@@ -704,8 +710,10 @@ async fn run_worker<S: SnapshotSink>(
     let mut rfkill = rfkill;
 
     if let Some(connection) = &connection {
-        if let Err(error) = Signals::add_matches(connection).await {
-            log_event("wifi-match", &error);
+        match stop.until(Signals::add_matches(connection)).await {
+            None => return,
+            Some(Err(error)) => log_event("wifi-match", &error),
+            Some(Ok(())) => {}
         }
         queue.push_back(CoreEvent::Refresh);
     } else {
@@ -760,6 +768,7 @@ async fn run_worker<S: SnapshotSink>(
             .unwrap_or(false);
 
         tokio::select! {
+            () = stop.requested() => break,
             command = commands.recv() => {
                 match command {
                     Some(command) => queue.push_back(CoreEvent::Command(command)),
@@ -887,6 +896,19 @@ mod tests {
         );
         assert_eq!(sink.snapshots().first(), Some(&WifiSnapshot::default()));
 
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while sink
+            .snapshots()
+            .last()
+            .map(|last| last.last_error.is_empty())
+            != Some(false)
+        {
+            assert!(
+                Instant::now() < deadline,
+                "the service error was not published"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
         drop(worker);
 
         let snapshots = sink.snapshots();
