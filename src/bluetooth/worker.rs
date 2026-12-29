@@ -178,9 +178,9 @@ impl BluetoothWorker {
 }
 
 impl Drop for BluetoothWorker {
+    /// Every sender has to be gone before the loop can end: this one first,
+    /// then the supervisor's clone, which the field order guarantees.
     fn drop(&mut self) {
-        // Every sender has to be gone before the loop can end: this one first,
-        // then the supervisor's clone, which the field order guarantees.
         self.handle.take();
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
@@ -223,6 +223,13 @@ pub fn agent_rejected() -> &'static str {
     "org.bluez.Error.Rejected"
 }
 
+/// Serves the commands and the bus signals until the command channel closes.
+///
+/// Without a bus there is nothing to serve: the worker keeps draining the
+/// commands so the senders see a running worker, and publishes nothing. The
+/// signal stream is created before the match rules: a signal emitted between
+/// `AddMatch` and the first poll (bluetoothd announcing a device right after the
+/// enumeration) must not be dropped on the floor.
 async fn run_worker<S: SnapshotSink>(
     sink: S,
     snapshots: Arc<RwLock<Arc<BluetoothSnapshot>>>,
@@ -233,8 +240,6 @@ async fn run_worker<S: SnapshotSink>(
         match tokio::time::timeout(DBUS_TIMEOUT, connect_bus(bus_address.as_deref())).await {
             Ok(Ok(connection)) => connection,
             _ => {
-                // Without a bus there is nothing to serve: keep draining so the
-                // senders see a running worker, and publish nothing.
                 while commands.recv().await.is_some() {}
                 return;
             }
@@ -255,9 +260,6 @@ async fn run_worker<S: SnapshotSink>(
         active_pairing: Arc::new(Mutex::new(None)),
         canceled_pairing: Arc::new(Mutex::new(None)),
     };
-    // The stream is created before the match rules: a signal emitted between
-    // `AddMatch` and the first poll (bluetoothd announcing a device right after
-    // the enumeration) must not be dropped on the floor.
     let mut signals = Signals::new(&worker.connection);
 
     worker.publish();
@@ -358,11 +360,12 @@ struct Worker<S: SnapshotSink> {
 }
 
 impl<S: SnapshotSink> Worker<S> {
+    /// Publishes the state. The actions read the adapter path and the discovery
+    /// flag back from the published snapshot, exactly as the frontend's manager
+    /// does.
     fn publish(&mut self) {
         self.sequence += 1;
         let snapshot = Arc::new(self.state.to_snapshot(self.sequence));
-        // The actions read these back from the published snapshot, exactly as
-        // the frontend's manager does.
         self.adapter = (!snapshot.adapter_path.is_empty()).then(|| snapshot.adapter_path.clone());
         self.discovering = snapshot.discovering;
         if let Ok(mut guard) = self.snapshots.write() {
@@ -444,13 +447,15 @@ impl<S: SnapshotSink> Worker<S> {
     }
 
     /// `GetManagedObjects` gives the state its initial contents.
+    /// Reads the managed objects into the state. The first enumeration with an
+    /// adapter turns pairable off, because bluetoothd may have been left
+    /// pairable by a previous run.
     async fn enumerate(&mut self) {
         match self.get_managed_objects().await {
             Ok(objects) => {
                 self.state.set_managed_objects(&objects);
                 self.publish();
                 if !self.startup_state_cleared && self.adapter.is_some() {
-                    // bluetoothd may have been left pairable by a previous run.
                     if let Err(error) = self
                         .set_adapter_property("Pairable", value_bool(false))
                         .await
@@ -679,6 +684,7 @@ impl<S: SnapshotSink> Worker<S> {
         .map_err(|error| bus_error_text(&error))
     }
 
+    /// Stopping a scan that is not running is not a failure worth showing.
     async fn stop_discovery(&mut self) {
         let Some(adapter) = self.adapter.clone() else {
             return;
@@ -687,11 +693,13 @@ impl<S: SnapshotSink> Worker<S> {
             .call(&adapter, ADAPTER_INTERFACE, "StopDiscovery")
             .await
         {
-            // Stopping a scan that is not running is not a failure worth showing.
             log_event("bluetooth-stop-discovery", &error);
         }
     }
 
+    /// Pairs the device. Stopping discovery first is best effort, since
+    /// discovery may already be stopped. A failure reports the error first and
+    /// removes the half-paired device quietly.
     async fn pair(&mut self, device_path: &str) {
         if !begin_operation(
             &mut self.state,
@@ -718,7 +726,6 @@ impl<S: SnapshotSink> Worker<S> {
             }
         }
         if self.discovering {
-            // Best effort: discovery may already be stopped.
             if let Some(adapter) = self.adapter.clone() {
                 let _ = self
                     .call(&adapter, ADAPTER_INTERFACE, "StopDiscovery")
@@ -746,7 +753,6 @@ impl<S: SnapshotSink> Worker<S> {
         match failure {
             Some(error) => {
                 self.set_error(&error);
-                // The error is reported first; the cleanup is quiet.
                 if let Some(adapter) = self.adapter.clone() {
                     let _ = self
                         .call_path(&adapter, ADAPTER_INTERFACE, "RemoveDevice", device_path)
@@ -956,9 +962,9 @@ impl<S: SnapshotSink> Worker<S> {
         self.register_agent_if_needed().await;
     }
 
+    /// A frontend that crashed must not leave the adapter inquiring or
+    /// pairable, and a half-paired device is removed quietly.
     async fn shutdown(&mut self) {
-        // A frontend that crashed must not leave the adapter inquiring or
-        // pairable, and a half-paired device is removed quietly.
         let pairing: Vec<String> = self
             .active
             .iter()
@@ -978,6 +984,9 @@ impl<S: SnapshotSink> Worker<S> {
     }
 }
 
+/// The pairing agent. Nothing can be typed on a game controller, so the
+/// passkey request is rejected. A cancel records the device, which the worker
+/// turns into "The pairing was canceled".
 struct BluetoothAgent {
     active: Arc<Mutex<Option<String>>>,
     canceled: Arc<Mutex<Option<String>>>,
@@ -1036,7 +1045,6 @@ impl BluetoothAgent {
     }
 
     async fn request_passkey(&self, _device: zvariant::ObjectPath<'_>) -> Result<u32, AgentError> {
-        // Nothing can be typed on a game controller.
         Err(AgentError::Rejected(agent_rejected().to_string()))
     }
 
@@ -1050,7 +1058,6 @@ impl BluetoothAgent {
     async fn cancel(&self) -> Result<(), AgentError> {
         if let Ok(mut active) = self.active.lock() {
             if let Some(path) = active.take() {
-                // The worker turns this into "The pairing was canceled".
                 if let Ok(mut canceled) = self.canceled.lock() {
                     *canceled = Some(path);
                 }
@@ -1079,13 +1086,13 @@ fn value_unsigned(value: u64) -> BluetoothPropertyValue {
     BluetoothPropertyValue::Unsigned(value)
 }
 
+/// The unsigned properties this worker writes (`PairableTimeout`) are 32-bit in
+/// BlueZ's introspection data. The reduction keeps every unsigned value as
+/// `u64`, so the wire type has to be narrowed back.
 fn property_to_value(value: &BluetoothPropertyValue) -> zvariant::Value<'static> {
     match value {
         BluetoothPropertyValue::Bool(value) => zvariant::Value::from(*value),
         BluetoothPropertyValue::Signed(value) => zvariant::Value::from(*value),
-        // The unsigned properties this worker writes (`PairableTimeout`) are
-        // 32-bit in BlueZ's introspection data. The reduction keeps every
-        // unsigned value as `u64`, so the wire type has to be narrowed back.
         BluetoothPropertyValue::Unsigned(value) => match u32::try_from(*value) {
             Ok(value) => zvariant::Value::from(value),
             Err(_) => zvariant::Value::from(*value),
@@ -1153,12 +1160,12 @@ fn convert_objects(objects: ManagedObjects) -> crate::bluetooth::state::Bluetoot
     result
 }
 
+/// `org.bluez.Battery1.Percentage` is a byte; the frontend reads `y` into the
+/// unsigned branch, and without that branch the snapshot would always report a
+/// zero battery.
 fn convert_value(value: &zvariant::Value<'_>) -> Option<BluetoothPropertyValue> {
     match value {
         zvariant::Value::Bool(value) => Some(BluetoothPropertyValue::Bool(*value)),
-        // `org.bluez.Battery1.Percentage` is a byte; the frontend reads `y`
-        // into the unsigned branch, and without this the snapshot would always
-        // report a zero battery.
         zvariant::Value::U8(value) => Some(BluetoothPropertyValue::Unsigned(*value as u64)),
         zvariant::Value::I16(value) => Some(BluetoothPropertyValue::Signed(*value as i64)),
         zvariant::Value::I32(value) => Some(BluetoothPropertyValue::Signed(*value as i64)),
