@@ -54,8 +54,6 @@ const DEVICE_BB: &str = "/org/bluez/hci0/dev_BB";
 /// A child of the adapter that is not a device: a factory reset must skip it.
 const MEDIA_CHILD: &str = "/org/bluez/hci0/media";
 
-// ------------------------------------------------------------ private bus
-
 struct PrivateBus {
     child: Child,
     address: String,
@@ -98,8 +96,6 @@ impl Drop for PrivateBus {
         let _ = self.child.wait();
     }
 }
-
-// --------------------------------------------------------- fake BlueZ model
 
 type Props = BTreeMap<String, OwnedValue>;
 type Interfaces = BTreeMap<String, Props>;
@@ -313,8 +309,6 @@ fn prop_u32(props: &Props, name: &str) -> u32 {
 fn format_value(value: &OwnedValue) -> String {
     format!("{:?}", **value)
 }
-
-// ----------------------------------------------------------- fake interfaces
 
 /// The BlueZ method error shape. Variants are emitted as
 /// `org.bluez.Error.<Variant>` so the worker's canonical mapping applies.
@@ -886,8 +880,6 @@ impl FakeAgentManager {
     }
 }
 
-// --------------------------------------------------------- fake BlueZ control
-
 struct FakeBluez {
     connection: zbus::blocking::Connection,
     shared: Arc<Shared>,
@@ -1103,8 +1095,6 @@ impl FakeBluez {
     }
 }
 
-// ---------------------------------------------------------------- the session
-
 struct SnapshotSinkImpl {
     latest: Arc<RwLock<serde_json::Value>>,
     wake: UnixStream,
@@ -1123,8 +1113,8 @@ impl SnapshotSink for SnapshotSinkImpl {
 
 static SESSIONS: AtomicUsize = AtomicUsize::new(0);
 
+/// A Unix socket path is limited to ~104 bytes; keep the fixture root short.
 fn scratch_root(label: &str) -> PathBuf {
-    // A Unix socket path is limited to ~104 bytes; keep the fixture root short.
     let short: String = label.chars().filter(|c| *c != '-').take(8).collect();
     let counter = SESSIONS.fetch_add(1, Ordering::SeqCst);
     let root =
@@ -1134,10 +1124,10 @@ fn scratch_root(label: &str) -> PathBuf {
     root
 }
 
+/// Fields drop in declaration order: the handle must go before the worker
+/// (the worker joins only once every sender is gone), and the fake and the
+/// bus must outlive both.
 struct Session {
-    // Fields drop in declaration order. The handle must go before the worker
-    // (the worker joins only once every sender is gone), and the fake and the
-    // bus must outlive both.
     latest: Arc<RwLock<serde_json::Value>>,
     wake_rx: UnixStream,
     snapshot_rx: mpsc::Receiver<BluetoothSnapshot>,
@@ -1489,9 +1479,6 @@ impl Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
-        // Bounded polite shutdown first: the server unlinks its socket, the
-        // worker's senders are released by the field drop order, then the
-        // fixture directory goes away.
         let _ = std::fs::remove_dir_all(&self.root);
     }
 }
@@ -1537,8 +1524,6 @@ fn handle_request(
             Err(error) => Handled::Reply(RpcResponse::refused(&request.request_id, error.0)),
         };
     }
-    // The socket tests stand in for an operator (root) peer; the kernel
-    // credential path is covered by the rpc tests.
     let effective = PeerCred { uid: 0, ..*cred };
     let context = LiveContext {
         device_db,
@@ -1591,14 +1576,11 @@ fn bluetooth_payload() -> RpcPayload {
     RpcPayload::default()
 }
 
-// ------------------------------------------------------------------ the tests
-
 #[test]
 fn managed_objects_and_signals_stream_as_rpc_events() {
     let mut session = Session::start("stream");
     let subscription = session.subscribe(&["bluetooth"]);
 
-    // The subscribe reply itself carries the current snapshot.
     let result = subscription
         .response
         .result
@@ -1619,7 +1601,6 @@ fn managed_objects_and_signals_stream_as_rpc_events() {
         "a Battery1 byte percentage must reach the snapshot"
     );
 
-    // A device appears: InterfacesAdded reaches the worker and the stream.
     session.fake.add_device(
         "/org/bluez/hci0/dev_CC",
         "AA:BB:CC:DD:EE:03",
@@ -1646,7 +1627,6 @@ fn managed_objects_and_signals_stream_as_rpc_events() {
         serde_json::json!("Keys")
     );
 
-    // A property change on an existing device: PropertiesChanged.
     session.fake.properties_changed(
         DEVICE_AA,
         DEVICE_INTERFACE,
@@ -1665,7 +1645,6 @@ fn managed_objects_and_signals_stream_as_rpc_events() {
     });
     assert_eq!(changed["topic"], serde_json::json!("bluetooth"));
 
-    // The device goes away: InterfacesRemoved.
     session.fake.remove_object("/org/bluez/hci0/dev_CC");
     let removed = session.next_event(&subscription, "the InterfacesRemoved frame", |event| {
         event["snapshot"]["devices"]
@@ -1778,8 +1757,6 @@ fn pairing_trusts_the_device_and_exercises_the_agent() {
         "the fake adapter must be pairable before a device pairs"
     );
 
-    // A request for a device that is not pairing is refused with the canonical
-    // BlueZ error, and the two typed-input callbacks always refuse.
     let (client, agent_owner, agent_path) = session.agent_proxy();
     assert_eq!(agent_owner, owner);
     let proxy = zbus::blocking::Proxy::new(
@@ -1818,7 +1795,6 @@ fn pairing_trusts_the_device_and_exercises_the_agent() {
         Err(other) => panic!("unexpected agent error: {other}"),
     }
 
-    // The real pair path: Trusted, then Pair, then the agent callback.
     let response = session.rpc(
         "bluetooth-pair",
         RpcPayload {
@@ -2037,13 +2013,11 @@ fn a_bluetoothd_restart_re_enumerates_and_re_registers_the_agent() {
         1
     );
 
-    // bluetoothd leaves the bus: the worker clears the adapter and devices.
     session.fake.release_name();
     session.wait_snapshot("the cleared state", |snapshot| {
         !snapshot.available && snapshot.devices.is_empty()
     });
 
-    // bluetoothd comes back: the worker re-enumerates and re-registers.
     session.fake.request_name();
     session.wait_snapshot("the recovered adapter", |snapshot| {
         snapshot.available && snapshot.adapter_path == ADAPTER_PATH
@@ -2082,7 +2056,6 @@ fn child_exit_stops_discovery_and_closes_pairing() {
     assert_eq!(response.status, Status::Ok, "{:?}", response.error);
     session.wait_snapshot("the scanning adapter", |snapshot| snapshot.discovering);
 
-    // The exact function the supervisor calls when the child exits.
     cleanup_child_hardware(session.control());
 
     session.wait_event(
@@ -2128,6 +2101,26 @@ fn cleanup_threads(name: &str) -> usize {
                 .unwrap_or(false)
         })
         .count()
+}
+
+/// On Linux, `pthread_join` returns once `exit_mm` wakes `clear_child_tid`,
+/// before `do_exit` removes `/proc/self/task/<tid>`. Polls briefly for kernel
+/// task reaping while the fake D-Bus call is still held so a leaked worker
+/// still fails this check.
+#[cfg(target_os = "linux")]
+fn assert_no_cleanup_threads(name: &str, context: &str) {
+    let deadline = Instant::now() + Duration::from_secs(1);
+    loop {
+        let count = cleanup_threads(name);
+        if count == 0 {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{context}: {count} {name} thread(s) still present"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
 }
 
 #[test]
@@ -2208,8 +2201,6 @@ fn a_stalled_bluez_never_blocks_supervision_or_profile_rpcs() {
         matches!(event, Event::AgentRegistered { .. })
     });
 
-    // The fake holds the Pair reply: the worker thread is stuck inside the
-    // command it is executing.
     let gate = Arc::new(tokio::sync::Notify::new());
     session.fake.set_pair_gate(Some(Arc::clone(&gate)));
     let response = session.rpc(
@@ -2225,8 +2216,6 @@ fn a_stalled_bluez_never_blocks_supervision_or_profile_rpcs() {
         |event| matches!(event, Event::PairEntered { device } if device == DEVICE_AA),
     );
 
-    // The command channel is bounded; a full queue is refused immediately and
-    // never blocks the supervision loop.
     for _ in 0..MAX_COMMANDS {
         session
             .queue(BluetoothCommand::StopDiscovery)
@@ -2239,8 +2228,6 @@ fn a_stalled_bluez_never_blocks_supervision_or_profile_rpcs() {
         "a full queue must be refused instead of blocking"
     );
 
-    // The child-exit cleanup is the same non-blocking path: it reads the
-    // published snapshot and only enqueues, so a held bus cannot delay it.
     let started = Instant::now();
     cleanup_child_hardware(session.control());
     assert!(
@@ -2248,7 +2235,6 @@ fn a_stalled_bluez_never_blocks_supervision_or_profile_rpcs() {
         "child-exit cleanup must not wait for the stalled bus"
     );
 
-    // The RPC surface and the poll loop keep working while the worker is held.
     let started = Instant::now();
     let response = session.rpc("profile-list", bluetooth_payload());
     assert_eq!(response.status, Status::Ok, "{:?}", response.error);
@@ -2312,10 +2298,9 @@ fn wipe_stops_starting_removals_at_the_deadline_and_joins_its_worker() {
         "no second removal call started before the deadline"
     );
     #[cfg(target_os = "linux")]
-    assert_eq!(
-        cleanup_threads("bluetooth-clear"),
-        0,
-        "the timed-out cleanup worker must be joined before returning"
+    assert_no_cleanup_threads(
+        "bluetooth-clear",
+        "the timed-out cleanup worker must be joined before returning",
     );
     session.fake.release_remove_device();
     session.wait_until("the released first removal", |session| {
@@ -2366,7 +2351,10 @@ fn wipe_reports_partial_device_completion_and_starts_no_more_calls() {
     assert!(!session.fake.has_device(DEVICE_AA));
     assert!(session.fake.has_device(DEVICE_BB));
     #[cfg(target_os = "linux")]
-    assert_eq!(cleanup_threads("bluetooth-clear"), 0);
+    assert_no_cleanup_threads(
+        "bluetooth-clear",
+        "the timed-out cleanup worker must be joined before returning",
+    );
     session.fake.release_remove_device();
     session.wait_until("the released second removal", |session| {
         session.event_count(|event| {

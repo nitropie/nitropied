@@ -161,4 +161,42 @@ mod tests {
         assert!(error.contains("cleanup deadline"), "{error}");
         assert!(!RAN.load(Ordering::SeqCst));
     }
+
+    #[test]
+    fn a_timed_out_worker_is_joined_before_returning() {
+        struct DropSignal(Arc<AtomicBool>);
+
+        impl Drop for DropSignal {
+            fn drop(&mut self) {
+                std::thread::sleep(Duration::from_millis(50));
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        thread_local! {
+            static SIGNAL: std::cell::RefCell<Option<DropSignal>> =
+                const { std::cell::RefCell::new(None) };
+        }
+
+        let exited = Arc::new(AtomicBool::new(false));
+        let worker_exited = Arc::clone(&exited);
+        let error = run_bounded(
+            "test-cleanup",
+            "Test",
+            Instant::now() + Duration::from_millis(20),
+            move |deadline, cancelled| async move {
+                SIGNAL.with(|slot| {
+                    *slot.borrow_mut() = Some(DropSignal(worker_exited));
+                });
+                let _ = before_deadline(deadline, &cancelled, std::future::pending::<()>()).await;
+                Err("cleanup deadline".to_string())
+            },
+        )
+        .expect_err("a stalled worker must time out");
+        assert!(error.contains("cleanup deadline"), "{error}");
+        assert!(
+            exited.load(Ordering::SeqCst),
+            "worker thread-local destructors must finish before run_bounded returns"
+        );
+    }
 }

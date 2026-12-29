@@ -3299,6 +3299,26 @@ fn cleanup_threads(name: &str) -> usize {
         .count()
 }
 
+/// On Linux, `pthread_join` returns once `exit_mm` wakes `clear_child_tid`,
+/// before `do_exit` removes `/proc/self/task/<tid>`. Polls briefly for kernel
+/// task reaping while the fake D-Bus call is still held so a leaked worker
+/// still fails this check.
+#[cfg(target_os = "linux")]
+fn assert_no_cleanup_threads(name: &str, context: &str) {
+    let deadline = Instant::now() + Duration::from_secs(1);
+    loop {
+        let count = cleanup_threads(name);
+        if count == 0 {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{context}: {count} {name} thread(s) still present"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
 #[test]
 fn the_factory_reset_wipes_every_network() {
     let _serial = wipe_serial();
@@ -3494,10 +3514,9 @@ fn the_wipe_stops_starting_removals_at_the_deadline_and_joins_its_worker() {
         1
     );
     #[cfg(target_os = "linux")]
-    assert_eq!(
-        cleanup_threads("wifi-clear"),
-        0,
-        "the timed-out cleanup worker must be joined before returning"
+    assert_no_cleanup_threads(
+        "wifi-clear",
+        "the timed-out cleanup worker must be joined before returning",
     );
     assert_eq!(session.fake.network_count(), 2, "nothing was removed yet");
     session.fake.release_remove_all();
@@ -3541,7 +3560,10 @@ fn the_wipe_reports_partial_interface_completion_and_starts_no_more_calls() {
         "only the completed interface saved its config"
     );
     #[cfg(target_os = "linux")]
-    assert_eq!(cleanup_threads("wifi-clear"), 0);
+    assert_no_cleanup_threads(
+        "wifi-clear",
+        "the timed-out cleanup worker must be joined before returning",
+    );
     session.fake.release_remove_all();
     std::thread::sleep(Duration::from_millis(150));
     assert_eq!(
