@@ -29,6 +29,7 @@ mod session;
 pub use session::{run_session, SessionOptions};
 mod child;
 mod cleanup;
+mod display_env;
 mod lifecycle;
 mod live;
 mod options;

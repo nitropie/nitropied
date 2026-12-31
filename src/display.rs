@@ -21,7 +21,8 @@ use std::fmt;
 
 pub use config::{DisplayConfig, DisplaySpec};
 pub use control::{
-    DisplayChange, DisplayControl, DisplayStatus, NoDisplay, PendingTransaction, StoredDisplay,
+    DisplayChange, DisplayControl, DisplayStatus, EffectiveDevice, NoDisplay, PendingTransaction,
+    StoredDisplay,
 };
 pub use enumerate::{DrmSource, KernelDrm};
 pub use live::{Clock, DisplayStore, LiveDisplay, SystemClock, CONFIRM_WINDOW, GRACE};

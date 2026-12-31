@@ -110,6 +110,7 @@ fn plan_for_route_resyncs_the_database_before_resolving_the_child() {
         ChildGates {
             guest_passcode: plan.guest_passcode.as_ref(),
             kiosk_gate: plan.kiosk_gate.as_ref(),
+            display: plan.display.as_ref(),
         },
     );
     assert!(
@@ -2026,5 +2027,86 @@ fn cleanup_acknowledgement_waits_for_delivery_then_clears_marker_and_profile_cle
     );
     assert!(!CleanupDelivery::pending_wipe_set(&supervisor.ctx.derived).expect("marker cleared"));
     drop(supervisor);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[cfg(target_os = "linux")]
+fn plan_with_display(
+    tag: &str,
+    source: crate::display::fakes::FakeDrm,
+    route: impl Fn(&Supervisor) -> Route,
+) -> (serde_json::Value, std::path::PathBuf) {
+    let (mut supervisor, root) = temp_supervisor(tag);
+    seed_admin(&mut supervisor);
+    supervisor.display = Box::new(crate::display::fakes::live(
+        crate::display::DisplayConfig::default(),
+        source,
+    ));
+    let route = route(&supervisor);
+    (plan_route(&mut supervisor, route), root)
+}
+
+#[cfg(target_os = "linux")]
+fn first_profile(supervisor: &Supervisor) -> Route {
+    Route::Profile(supervisor.ctx.derived.profiles[0].id.clone())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn session_next_carries_the_effective_display_for_every_route() {
+    use crate::display::fakes::{monitor, FakeDrm};
+    type RouteSelector = fn(&Supervisor) -> Route;
+    let routes: [(&str, RouteSelector); 3] = [
+        ("profile", first_profile),
+        ("chooser", |_| Route::Chooser),
+        ("onboarding", |_| Route::Onboarding),
+    ];
+    for (name, route) in routes {
+        let (value, root) = plan_with_display(
+            &format!("next-display-{name}"),
+            FakeDrm(Ok(vec![monitor()])),
+            route,
+        );
+        assert_eq!(
+            value["displayEnv"],
+            serde_json::json!({
+                "NITROPIE_DISPLAY_CARD": "/dev/dri/card1",
+                "NITROPIE_DISPLAY_OUTPUT": "HDMI-A-1",
+                "NITROPIE_DISPLAY_INDEX": "0",
+                "NITROPIE_DISPLAY_WIDTH": "1920",
+                "NITROPIE_DISPLAY_HEIGHT": "1080",
+                "NITROPIE_DISPLAY_REFRESH_HZ": "60",
+                "NITROPIE_DISPLAY_MODE": "1920x1080@60",
+            }),
+            "{name}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn session_next_still_plans_a_session_without_a_connected_output() {
+    use crate::display::fakes::FakeDrm;
+    let (value, root) =
+        plan_with_display("next-display-none", FakeDrm(Ok(Vec::new())), first_profile);
+    assert_eq!(value["route"]["kind"], "profile");
+    assert!(value["sessionNonce"].is_string());
+    assert!(value["displayEnv"].is_null());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn session_next_still_plans_a_session_when_the_display_backend_fails() {
+    use crate::display::fakes::FakeDrm;
+    let (value, root) = plan_with_display(
+        "next-display-error",
+        FakeDrm(Err("no DRM card".to_string())),
+        first_profile,
+    );
+    assert_eq!(value["route"]["kind"], "profile");
+    assert!(value["sessionNonce"].is_string());
+    assert!(value["displayEnv"].is_null());
     let _ = std::fs::remove_dir_all(&root);
 }

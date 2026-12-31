@@ -1,6 +1,7 @@
 use super::child::{
     signed_status, spawn_child, ChildGates, ChildHandle, GuestPasscodeEnv, KioskGateEnv,
 };
+use super::display_env::DisplayEnv;
 use super::runner_host::profile_residue;
 use super::startup::load_context;
 use super::*;
@@ -72,6 +73,8 @@ struct NextWire {
     must_set_password: Option<bool>,
     kiosk_gate: Option<KioskGateWire>,
     guest_gate: Option<GuestGateWire>,
+    #[serde(default)]
+    display_env: Option<std::collections::BTreeMap<String, String>>,
     notice: Option<String>,
     cleanup_paths: Vec<PathBuf>,
     #[serde(default)]
@@ -202,6 +205,7 @@ struct WirePlan {
     profile: Option<config::DerivedProfile>,
     guest: Option<GuestPasscodeEnv>,
     kiosk: Option<KioskGateEnv>,
+    display: Option<DisplayEnv>,
 }
 
 fn plan_from_wire(next: NextWire) -> Result<WirePlan, Refusal> {
@@ -269,6 +273,7 @@ fn plan_from_wire(next: NextWire) -> Result<WirePlan, Refusal> {
             required: gate.require_for_kiosk,
             hash: gate.passcode_hash,
         }),
+        display: next.display_env.map(DisplayEnv::from_wire).transpose()?,
     })
 }
 
@@ -686,6 +691,7 @@ fn run_connection(
         let gates = ChildGates {
             guest_passcode: plan.guest.as_ref(),
             kiosk_gate: plan.kiosk.as_ref(),
+            display: plan.display.as_ref(),
         };
         let mut child = spawn_child(
             ctx,

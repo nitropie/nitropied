@@ -1028,3 +1028,73 @@ fn runner_reconnects_after_interrupted_cleanup_and_reaches_onboarding() {
         "the restarted daemon reaches onboarding after the cleanup ack"
     );
 }
+
+const DISPLAY_ENV: [(&str, &str); 7] = [
+    ("NITROPIE_DISPLAY_CARD", "/dev/dri/card1"),
+    ("NITROPIE_DISPLAY_OUTPUT", "HDMI-A-2"),
+    ("NITROPIE_DISPLAY_INDEX", "1"),
+    ("NITROPIE_DISPLAY_WIDTH", "1280"),
+    ("NITROPIE_DISPLAY_HEIGHT", "720"),
+    ("NITROPIE_DISPLAY_REFRESH_HZ", "50"),
+    ("NITROPIE_DISPLAY_MODE", "1280x720@50"),
+];
+
+fn display_script() -> String {
+    r#"eval "printf 'READY %s chooser\n' \"\$NITROPIE_SESSION_NONCE\" >&\$NITROPIE_READY_FD"; printf '%s|%s|%s|%s|%s|%s|%s' "$NITROPIE_DISPLAY_CARD" "$NITROPIE_DISPLAY_OUTPUT" "$NITROPIE_DISPLAY_INDEX" "$NITROPIE_DISPLAY_WIDTH" "$NITROPIE_DISPLAY_HEIGHT" "$NITROPIE_DISPLAY_REFRESH_HZ" "$NITROPIE_DISPLAY_MODE" > @ROOT@/display-env; exit 0"#.to_string()
+}
+
+#[test]
+fn runner_hands_the_planned_display_to_the_child() {
+    let fixture = Fixture::new("display-child", &display_script());
+    let mut next = chooser_next();
+    next["displayEnv"] = json!(DISPLAY_ENV
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect::<std::collections::BTreeMap<_, _>>());
+    let daemon = FakeDaemon::start(
+        &fixture.socket,
+        vec![
+            ok(json!({})),
+            ok(next),
+            ok(json!({"live": true})),
+            ok(json!({"phase": "chooser", "lastProfile": null})),
+            ok(quit_reply()),
+        ],
+    );
+    fixture.run(&fixture.options()).expect("session");
+    daemon.finish();
+    let seen = std::fs::read_to_string(fixture.root.join("display-env")).expect("child env");
+    assert_eq!(seen, "/dev/dri/card1|HDMI-A-2|1|1280|720|50|1280x720@50");
+}
+
+#[test]
+fn runner_starts_the_child_without_display_when_the_plan_has_none() {
+    let fixture = Fixture::new("no-display-child", &display_script());
+    let mut next = chooser_next();
+    next["displayEnv"] = serde_json::Value::Null;
+    let daemon = FakeDaemon::start(
+        &fixture.socket,
+        vec![
+            ok(json!({})),
+            ok(next),
+            ok(json!({"live": true})),
+            ok(json!({"phase": "chooser", "lastProfile": null})),
+            ok(quit_reply()),
+        ],
+    );
+    fixture.run(&fixture.options()).expect("session");
+    daemon.finish();
+    let seen = std::fs::read_to_string(fixture.root.join("display-env")).expect("child env");
+    assert_eq!(seen, "||||||");
+}
+
+#[test]
+fn runner_refuses_a_plan_whose_display_does_not_match_the_contract() {
+    let fixture = Fixture::new("bad-display-child", &display_script());
+    let mut next = chooser_next();
+    next["displayEnv"] = json!({"NITROPIE_DISPLAY_CARD": "/dev/dri/card0"});
+    let daemon = FakeDaemon::start(&fixture.socket, vec![ok(json!({})), ok(next)]);
+    assert!(fixture.run(&fixture.options()).is_err());
+    daemon.finish();
+    assert!(!fixture.root.join("display-env").exists());
+}

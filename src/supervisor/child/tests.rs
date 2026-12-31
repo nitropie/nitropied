@@ -335,6 +335,7 @@ fn guest_env_carries_only_the_exit_gate_and_no_device_database() {
         ChildGates {
             guest_passcode: Some(&gate),
             kiosk_gate: None,
+            display: None,
         },
     );
     assert!(env.contains(&(
@@ -361,6 +362,7 @@ fn guest_env_carries_only_the_exit_gate_and_no_device_database() {
         ChildGates {
             guest_passcode: Some(&gate),
             kiosk_gate: None,
+            display: None,
         },
     );
     assert!(env.contains(&(
@@ -511,6 +513,7 @@ fn kiosk_env_carries_the_gate_only_for_the_permanent_profile() {
         ChildGates {
             guest_passcode: None,
             kiosk_gate: Some(&gate),
+            display: None,
         },
     );
     assert!(env.contains(&("NITROPIE_REQUIRE_KIOSK".to_string(), "1".to_string())));
@@ -533,6 +536,7 @@ fn kiosk_env_carries_the_gate_only_for_the_permanent_profile() {
         ChildGates {
             guest_passcode: None,
             kiosk_gate: Some(&gate),
+            display: None,
         },
     );
     assert!(env.contains(&("NITROPIE_REQUIRE_KIOSK".to_string(), "0".to_string())));
@@ -552,6 +556,7 @@ fn kiosk_env_carries_the_gate_only_for_the_permanent_profile() {
         ChildGates {
             guest_passcode: None,
             kiosk_gate: Some(&gate),
+            display: None,
         },
     );
     for name in ["NITROPIE_REQUIRE_KIOSK", "NITROPIE_PASSCODE_HASH"] {
@@ -572,6 +577,7 @@ fn kiosk_env_carries_the_gate_only_for_the_permanent_profile() {
             ChildGates {
                 guest_passcode: None,
                 kiosk_gate: Some(&gate),
+                display: None,
             },
         );
         for name in ["NITROPIE_REQUIRE_KIOSK", "NITROPIE_PASSCODE_HASH"] {
@@ -755,5 +761,68 @@ fn parse_live_request_rejects_full_history_and_stale_nonce_switch_requests() {
             "switch request nonce does not match the live child"
         ),
         Ok(_) => panic!("stale nonce switch request was accepted"),
+    }
+}
+
+fn sample_display() -> DisplayEnv {
+    let display = crate::display::fakes::live(
+        crate::display::DisplayConfig::default(),
+        crate::display::fakes::FakeDrm(Ok(vec![crate::display::fakes::monitor()])),
+    );
+    use crate::display::DisplayControl;
+    let (env, _) = super::super::display_env::display_env_for(display.status());
+    env.expect("a display")
+}
+
+#[test]
+fn child_env_exports_the_display_to_every_kind_of_session() {
+    let ctx = test_context();
+    let display = sample_display();
+    let gates = ChildGates {
+        display: Some(&display),
+        ..ChildGates::default()
+    };
+    for (mode, profile) in [
+        ("chooser", None),
+        ("onboarding", None),
+        ("profile", Some(&ctx.derived.profiles[0])),
+    ] {
+        let env = child_env_for(&ctx, mode, profile, "nonce", 3, gates);
+        for key in DISPLAY_ENV_KEYS {
+            let count = env.iter().filter(|(name, _)| name == key).count();
+            assert_eq!(count, 1, "{mode} must carry {key} once");
+        }
+        assert!(env.contains(&(
+            "NITROPIE_DISPLAY_MODE".to_string(),
+            "1920x1080@60".to_string()
+        )));
+        assert!(env.contains(&(
+            "NITROPIE_DISPLAY_CARD".to_string(),
+            "/dev/dri/card1".to_string()
+        )));
+    }
+}
+
+#[test]
+fn child_env_without_a_display_carries_no_display_variable() {
+    let ctx = test_context();
+    let env = child_env_for(&ctx, "chooser", None, "nonce", 3, ChildGates::default());
+    assert!(!env
+        .iter()
+        .any(|(key, _)| DISPLAY_ENV_KEYS.contains(&key.as_str())));
+}
+
+#[test]
+fn the_inherited_display_variables_are_scrubbed_before_the_child_starts() {
+    let mut cmd = Command::new("/bin/true");
+    for key in DISPLAY_ENV_KEYS {
+        cmd.env(key, "stale");
+    }
+    scrub_child_inherited_env(&mut cmd);
+    for key in DISPLAY_ENV_KEYS {
+        let entry = cmd
+            .get_envs()
+            .find(|(name, _)| *name == std::ffi::OsStr::new(key));
+        assert_eq!(entry, Some((std::ffi::OsStr::new(key), None)), "{key}");
     }
 }

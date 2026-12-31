@@ -137,6 +137,31 @@ disconnected output; `preferred` is `null` when the monitor flags none. `cap`,
 `null` when no output is connected or the output has no usable mode, and
 `problem` then says why. A failure to read the card is a refused response.
 
+**Session environment.** Each session plan (the `session-next` result and the
+child the runner starts) carries the effective device output and mode as seven
+variables, so the frontend and the launcher do not query the card themselves:
+
+| Variable | Value | Example |
+| --- | --- | --- |
+| `NITROPIE_DISPLAY_CARD` | KMS card device path | `/dev/dri/card0` |
+| `NITROPIE_DISPLAY_OUTPUT` | connector name | `HDMI-A-1` |
+| `NITROPIE_DISPLAY_INDEX` | 0-based index among the connected connectors | `0` |
+| `NITROPIE_DISPLAY_WIDTH` | pixels | `1920` |
+| `NITROPIE_DISPLAY_HEIGHT` | pixels | `1080` |
+| `NITROPIE_DISPLAY_REFRESH_HZ` | whole hertz | `60` |
+| `NITROPIE_DISPLAY_MODE` | canonical mode id | `1920x1080@60` |
+
+They are the `device` of `display-status` at the moment the plan is issued, and
+all seven are set together. The plan JSON carries them as `displayEnv`, an
+object keyed by variable name. When no output is connected, the output has no
+usable mode, or the card cannot be read, `displayEnv` is `null`, none of the
+variables is set, and the daemon logs a `display-env-skipped` event with the
+reason; the session still starts. A consumer of `displayEnv: null` must unset
+all seven variables, and the runner unsets them before it starts every child, so
+a value inherited from an older launcher never reaches the frontend. nitropied
+does not set a mode, hold a card descriptor or restart the frontend; a mode
+change applies from the next session plan on.
+
 **`display-resolve`** (`nitropiectl display resolve --prefer <preference>
 [--accept any|WxH,WxH...] --json`). The request payload carries `prefer`
 (required) and `accept` (optional list of `{ "width", "height" }`; absent means

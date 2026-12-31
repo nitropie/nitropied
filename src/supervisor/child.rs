@@ -1,3 +1,4 @@
+use super::display_env::{DisplayEnv, DISPLAY_ENV_KEYS};
 use super::*;
 
 /// Environment inherited by the supervisor that must never reach the chooser.
@@ -67,6 +68,7 @@ pub(super) struct KioskGateEnv {
 pub(super) struct ChildGates<'a> {
     pub(super) guest_passcode: Option<&'a GuestPasscodeEnv>,
     pub(super) kiosk_gate: Option<&'a KioskGateEnv>,
+    pub(super) display: Option<&'a DisplayEnv>,
 }
 
 pub(super) struct SessionPlan {
@@ -74,6 +76,7 @@ pub(super) struct SessionPlan {
     pub(super) profile: Option<config::DerivedProfile>,
     pub(super) guest_passcode: Option<GuestPasscodeEnv>,
     pub(super) kiosk_gate: Option<KioskGateEnv>,
+    pub(super) display: Option<DisplayEnv>,
 }
 
 fn guest_passcode_env(device_db: &Path) -> Result<GuestPasscodeEnv, Refusal> {
@@ -306,6 +309,9 @@ pub(super) fn child_env_for(
             ));
         }
     }
+    if let Some(display) = gates.display {
+        env.extend(display.vars().iter().map(|(k, v)| (k.clone(), v.clone())));
+    }
     if ctx.session_root.join(layout::NOTICE_FILE).exists() {
         env.push((
             "NITROPIE_SESSION_NOTICE".to_string(),
@@ -324,6 +330,9 @@ fn scrub_child_inherited_env(cmd: &mut Command) {
     cmd.env_remove("NITROPIE_GUEST_PASSCODE_HASH");
     cmd.env_remove("NITROPIE_REQUIRE_KIOSK");
     cmd.env_remove("NITROPIE_PASSCODE_HASH");
+    for key in DISPLAY_ENV_KEYS {
+        cmd.env_remove(key);
+    }
 }
 
 fn check_request_replay(
@@ -601,6 +610,7 @@ impl Supervisor {
             profile,
             guest_passcode,
             kiosk_gate,
+            display: self.display_env_for_plan(),
         })
     }
 
