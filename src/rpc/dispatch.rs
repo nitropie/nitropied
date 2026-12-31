@@ -1,6 +1,6 @@
 use super::auth::{
-    authorize, authorize_device_settings, authorize_hardware, check_live_identity, LiveAuthority,
-    PeerCred, SessionTrust,
+    authorize, authorize_device_settings, authorize_display, authorize_hardware,
+    check_live_identity, LiveAuthority, PeerCred, SessionTrust,
 };
 use super::wire::{
     BluetoothAction, DeviceRevision, DeviceSetting, DeviceSettingsAction, DeviceSettingsHeadResult,
@@ -19,6 +19,8 @@ use crate::protocol::Action;
 use crate::system_ops::CommandRunner;
 use std::collections::HashSet;
 use std::path::Path;
+
+mod display;
 
 /// Hard cap on request IDs retained for one live session nonce. When the
 /// session reaches the cap, new request IDs are refused until restart instead
@@ -116,6 +118,7 @@ pub struct LiveContext<'a> {
     pub now: &'a str,
     pub bluetooth: &'a dyn crate::bluetooth::BluetoothControl,
     pub wifi: &'a dyn crate::wifi::WifiControl,
+    pub display: &'a dyn crate::display::DisplayControl,
 }
 
 /// The result of one authorized request. `Applied` tells the supervisor to
@@ -178,6 +181,15 @@ pub fn dispatch(
             }),
         };
     }
+    if let Op::Display(action) = op {
+        return Ok(Dispatched::Reply {
+            response: match authorize_display(cred, trust) {
+                Ok(()) => display::response(request, action, context.display),
+                Err(err) => RpcResponse::refused(&request.request_id, err.0),
+            },
+            refresh: false,
+        });
+    }
     if let Op::DeviceSettings(action) = op {
         return match authorize_device_settings(cred, trust, live, request, context.device_db) {
             Ok(scope) => Ok(Dispatched::Reply {
@@ -234,6 +246,13 @@ pub fn dispatch(
             response: RpcResponse::refused(
                 &request.request_id,
                 "the Wi-Fi action needs the hardware channel".to_string(),
+            ),
+            refresh: false,
+        }),
+        Op::Display(_) => Ok(Dispatched::Reply {
+            response: RpcResponse::refused(
+                &request.request_id,
+                "the display action is served before this branch".to_string(),
             ),
             refresh: false,
         }),

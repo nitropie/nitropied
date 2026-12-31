@@ -604,6 +604,7 @@ impl Supervisor {
             now: &now,
             bluetooth: self.bluetooth.as_ref(),
             wifi: self.wifi.as_ref(),
+            display: self.display.as_ref(),
         };
         match rpc::dispatch(
             cred,

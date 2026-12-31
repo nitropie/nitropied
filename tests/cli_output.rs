@@ -342,6 +342,7 @@ impl BluetoothDaemon {
                     now: "2026-12-09T00:00:00Z",
                     bluetooth: control,
                     wifi: &nitropied::wifi::NoWifi,
+                    display: &nitropied::display::NoDisplay,
                 };
                 match rpc::dispatch(
                     cred,
@@ -836,6 +837,7 @@ impl WifiDaemon {
                     now: "2026-12-09T00:00:00Z",
                     bluetooth: bluetooth_control,
                     wifi: wifi_control,
+                    display: &nitropied::display::NoDisplay,
                 };
                 match rpc::dispatch(
                     cred,

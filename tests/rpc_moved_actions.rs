@@ -159,6 +159,7 @@ fn round_trip(server: &mut RpcServer, request: &RpcRequest, fixture: &mut Fixtur
         now: NOW,
         bluetooth: &NoBluetooth,
         wifi: &nitropied::wifi::NoWifi,
+        display: &nitropied::display::NoDisplay,
     };
     let mut served = false;
     for _ in 0..300 {

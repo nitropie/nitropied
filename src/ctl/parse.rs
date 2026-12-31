@@ -1,3 +1,4 @@
+use super::display::{self, DisplayOptions};
 use super::{BluetoothAction, BluetoothTarget, Cli, Command, Format, WifiAction, HELP};
 use crate::domain;
 use crate::error::Refusal;
@@ -9,6 +10,7 @@ struct ParsedOptions {
     name: Option<String>,
     format: Option<Format>,
     passphrase_stdin: bool,
+    display: DisplayOptions,
     positional: Vec<String>,
 }
 
@@ -16,8 +18,17 @@ pub(super) fn parse(args: &[String]) -> Result<Option<Cli>, Refusal> {
     let Some(options) = parse_options(args)? else {
         return Ok(None);
     };
-    let command = parse_command(&options.positional, options.passphrase_stdin)?;
-    validate_options(options.name.as_deref(), options.passphrase_stdin, &command)?;
+    let command = parse_command(
+        &options.positional,
+        options.passphrase_stdin,
+        &options.display,
+    )?;
+    validate_options(
+        options.name.as_deref(),
+        options.passphrase_stdin,
+        &options.display,
+        &command,
+    )?;
     Ok(Some(Cli {
         socket: options.socket,
         config_file: options.config_file,
@@ -33,6 +44,7 @@ fn parse_options(args: &[String]) -> Result<Option<ParsedOptions>, Refusal> {
     let mut name = None;
     let mut format = None;
     let mut passphrase_stdin = false;
+    let mut display = DisplayOptions::default();
     let mut positional: Vec<String> = Vec::new();
     let mut index = 0;
     while index < args.len() {
@@ -46,6 +58,9 @@ fn parse_options(args: &[String]) -> Result<Option<ParsedOptions>, Refusal> {
             "--config-file" => config_file = next_value(args, &mut index, "--config-file")?,
             "--name" => name = Some(next_value(args, &mut index, "--name")?),
             "--passphrase-stdin" => passphrase_stdin = true,
+            "--prefer" => display.prefer = Some(next_value(args, &mut index, "--prefer")?),
+            "--accept" => display.accept = Some(next_value(args, &mut index, "--accept")?),
+            "--json" => format = Some(Format::Json),
             "-F" | "--format" => {
                 let value = next_value(args, &mut index, "--format")?;
                 format = Some(match value.as_str() {
@@ -77,11 +92,16 @@ fn parse_options(args: &[String]) -> Result<Option<ParsedOptions>, Refusal> {
         name,
         format,
         passphrase_stdin,
+        display,
         positional,
     }))
 }
 
-fn parse_command(positional: &[String], passphrase_stdin: bool) -> Result<Command, Refusal> {
+fn parse_command(
+    positional: &[String],
+    passphrase_stdin: bool,
+    display_options: &DisplayOptions,
+) -> Result<Command, Refusal> {
     match positional {
         [status] if status == "status" => Ok(Command::Status),
         [profile, list] if profile == "profile" && list == "list" => Ok(Command::List),
@@ -98,8 +118,11 @@ fn parse_command(positional: &[String], passphrase_stdin: bool) -> Result<Comman
         [first, rest @ ..] if first == "wifi" => {
             parse_wifi_command(rest, passphrase_stdin).unwrap_or_else(|| Err(unknown_command()))
         }
+        [first, rest @ ..] if first == "display" => {
+            display::parse_command(rest, display_options).unwrap_or_else(|| Err(unknown_command()))
+        }
         [] => Err(Refusal(
-            "no command given; expected 'status', 'profile list', 'profile password reset <uuid>', a 'bluetooth' command or a 'wifi' command"
+            "no command given; expected 'status', 'profile list', 'profile password reset <uuid>', a 'bluetooth', 'wifi' or 'display' command"
                 .to_string(),
         )),
         _ => Err(unknown_command()),
@@ -108,7 +131,7 @@ fn parse_command(positional: &[String], passphrase_stdin: bool) -> Result<Comman
 
 fn unknown_command() -> Refusal {
     Refusal(
-        "unknown command; expected 'status', 'profile list', 'profile password reset <uuid>', a 'bluetooth' command or a 'wifi' command"
+        "unknown command; expected 'status', 'profile list', 'profile password reset <uuid>', a 'bluetooth', 'wifi' or 'display' command"
             .to_string(),
     )
 }
@@ -224,8 +247,14 @@ fn parse_wifi_command(rest: &[String], passphrase_stdin: bool) -> Option<Result<
 fn validate_options(
     name: Option<&str>,
     passphrase_stdin: bool,
+    display_options: &DisplayOptions,
     command: &Command,
 ) -> Result<(), Refusal> {
+    if display_options.any() && !matches!(command, Command::Display(_)) {
+        return Err(Refusal(
+            "--prefer and --accept are only valid for 'display resolve'".to_string(),
+        ));
+    }
     if name.is_some() && !matches!(command, Command::List) {
         return Err(Refusal(
             "--name is only valid for 'profile list'".to_string(),

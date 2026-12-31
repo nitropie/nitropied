@@ -2262,6 +2262,7 @@ fn handle_request(
         now: NOW,
         bluetooth: &NoBluetoothControl,
         wifi: handle.as_ref(),
+        display: &nitropied::display::NoDisplay,
     };
     match rpc::dispatch(&effective, request, &trust, live, history, &context) {
         Ok(Dispatched::Reply { response, .. }) | Ok(Dispatched::Applied { response, .. }) => {

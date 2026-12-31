@@ -180,6 +180,30 @@ impl DeviceSettingsAction {
     }
 }
 
+/// The read-only display operations authorized by `authorize_display`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DisplayAction {
+    Status,
+    Resolve,
+}
+
+impl DisplayAction {
+    pub fn name(self) -> &'static str {
+        match self {
+            DisplayAction::Status => "display-status",
+            DisplayAction::Resolve => "display-resolve",
+        }
+    }
+
+    pub fn parse(name: &str) -> Option<Self> {
+        match name {
+            "display-status" => Some(DisplayAction::Status),
+            "display-resolve" => Some(DisplayAction::Resolve),
+            _ => None,
+        }
+    }
+}
+
 /// One RPC operation. Profile mutations are the session actions the supervisor
 /// used to restart the child for; the two profile operations have no live
 /// session and are served to an operator.
@@ -194,6 +218,7 @@ pub enum Op {
     Bluetooth(BluetoothAction),
     Wifi(WifiAction),
     DeviceSettings(DeviceSettingsAction),
+    Display(DisplayAction),
 }
 
 impl Op {
@@ -207,6 +232,7 @@ impl Op {
             Op::Bluetooth(action) => action.name(),
             Op::Wifi(action) => action.name(),
             Op::DeviceSettings(action) => action.name(),
+            Op::Display(action) => action.name(),
         }
     }
 
@@ -218,6 +244,7 @@ impl Op {
             "subscribe" => Some(Op::Subscribe),
             other => DeviceSettingsAction::parse(other)
                 .map(Op::DeviceSettings)
+                .or_else(|| DisplayAction::parse(other).map(Op::Display))
                 .or_else(|| BluetoothAction::parse(other).map(Op::Bluetooth))
                 .or_else(|| WifiAction::parse(other).map(Op::Wifi))
                 .or_else(|| Action::parse(other).map(Op::Live)),
@@ -395,6 +422,13 @@ pub struct RpcPayload {
     /// redacted in Debug output and zeroed when the payload is dropped.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub passphrase: Option<crate::wifi::Secret>,
+    /// The preference of a `display-resolve` request: `default`, `WxH@R[i]`
+    /// or `max:WxH`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefer: Option<String>,
+    /// The sizes a `display-resolve` caller can use. Absent means any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accept: Option<Vec<crate::display::Size>>,
 }
 
 /// The passcode, guest-passcode and passphrase fields are the request's owned

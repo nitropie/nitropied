@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 
 const DEFAULT_CONFIG_FILE: &str = "/etc/nitropie/profile-config.json";
 
+mod display;
 mod parse;
 use self::parse::parse;
 
@@ -68,6 +69,7 @@ enum Command {
     PasswordReset(String),
     Bluetooth(BluetoothAction),
     Wifi(WifiAction),
+    Display(display::DisplayAction),
 }
 
 #[derive(Debug)]
@@ -99,6 +101,8 @@ USAGE:
     nitropiectl [OPTIONS] wifi connect <ssid> [--passphrase-stdin]
     nitropiectl [OPTIONS] wifi disconnect
     nitropiectl [OPTIONS] wifi forget <ssid>
+    nitropiectl [OPTIONS] display status
+    nitropiectl [OPTIONS] display resolve --prefer <preference> [--accept <sizes>]
 
 COMMANDS:
     status                       Show whether a live session child is running.
@@ -130,6 +134,22 @@ COMMANDS:
                                  command line, in output or in an error.
     wifi disconnect              Disconnect the current network.
     wifi forget <ssid>           Remove every saved block of the network.
+    display status               Show the outputs, the valid modes, the cap,
+                                 the stored and pending selection and the
+                                 effective device mode. Any profile may read it.
+    display resolve              Resolve a preference to one output and mode,
+                                 as an emulator launch would. Read-only; the
+                                 daemon alone resolves modes.
+
+DISPLAY PREFERENCES:
+    default                      The device mode.
+    WxH@R[i]                     An exact mode id, for example 1920x1080@59.94
+                                 or 1920x1080@50.00i (R in Hz with two decimals,
+                                 i for interlaced).
+    max:WxH                      The largest valid mode within WxH.
+    A preference that is not valid on the current display resolves to the
+    device mode (reason 'fallback'). '--accept any' (the default) allows every
+    valid mode; '--accept 1920x1080,1280x720' limits the choice to those sizes.
 
 BLUETOOTH TARGETS:
     A target is either a canonical BlueZ object path (/org/bluez/...) or a
@@ -148,6 +168,10 @@ OPTIONS:
                                  Only valid for 'profile list'.
     -F, --format <json|table>    Output format. Defaults to a table on a TTY
                                  and JSON otherwise.
+    --prefer <preference>        The preference of 'display resolve'.
+    --accept <any|WxH[,WxH...]>  The sizes the caller can use. Only valid for
+                                 'display resolve'.
+    --json                       Same as '--format json'.
     --passphrase-stdin           Read the Wi-Fi passphrase from stdin. Only
                                  valid for 'wifi connect'; a passphrase cannot
                                  be passed as an argument.
@@ -229,6 +253,7 @@ fn execute(cli: &Cli) -> Result<i32, Refusal> {
         }
         Command::Bluetooth(action) => execute_bluetooth(&socket, action, cli.format),
         Command::Wifi(action) => execute_wifi(&socket, action, cli.format),
+        Command::Display(action) => display::execute(&socket, action, cli.format),
     }
 }
 

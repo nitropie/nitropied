@@ -30,6 +30,7 @@ nitropiectl status
 nitropiectl profile list
 nitropiectl wifi scan
 nitropiectl bluetooth status
+nitropiectl display status
 ```
 
 Requests on both sockets are framed JSON: a four-byte big-endian length
@@ -44,6 +45,105 @@ settings preset, the per-profile artifact templates and the fixed appliance
 invariants. Every path it names must be absolute, and template and artifact
 sources must be immutable. Users and profiles are not declared there: they live
 in the device database.
+
+## Display
+
+nitropied is the only component that resolves display modes. It enumerates the
+connectors of the KMS card read-only (no DRM master needed; the daemon user
+needs read access to `/dev/dri/card*`), applies the declarative cap and answers
+`display-status` and `display-resolve`. It never applies a mode: whoever holds
+the DRM master (the frontend or an emulator) does. Both requests are read-only
+and open to every profile, including Guest, to the processes the session
+starts, and to root, the daemon user and the session user; any other uid is
+refused.
+
+`spec.display` of the `ProfileConfig` is optional:
+
+```json
+{ "display": { "maxMode": { "width": 1920, "height": 1080 },
+               "defaultMode": "1920x1080@60.00" } }
+```
+
+`maxMode` (or `null`) caps the offered modes: a mode is valid when its width and
+height are both within the cap. `defaultMode` (or `null`) is a canonical mode id
+used when no selection is stored; `null` selects the monitor's preferred mode.
+Dimensions must be positive and the mode id canonical, or the configuration is
+rejected.
+
+**Vocabulary.** A canonical mode id is `WxH@R` with `R` in Hz to two decimals
+and an `i` suffix for interlaced modes: `1920x1080@60.00`, `1920x1080@59.94`,
+`1920x1080@50.00i`. Of modes with the same id the first in DRM order is kept.
+Interlaced modes report the field rate. A preference is `default`, an exact
+mode id, or `max:WxH` (the largest valid mode within `W`x`H`).
+
+**Resolution.** The device output is the stored one while it is connected, else
+the first connected output. Valid modes are the modes of that output within the
+cap; when none fits the cap, the cap is ignored for that output and
+`capIgnored` is `true`. The device mode is the stored mode (only when the stored
+output is the device output), else `defaultMode`, else the monitor's preferred
+mode, each only if valid, else the largest valid mode by area and then
+refresh. `resolve` answers `default` with the device mode; an exact preference
+with that mode when it is valid and accepted; `max:WxH` with the largest
+accepted valid mode within the limit, choosing the refresh rate equal to the
+device mode's, else the nearest (ties go to the higher rate), preferring
+progressive over interlaced at equal rates. Anything unsatisfiable resolves to
+the device mode with reason `fallback`. A pending change that awaits
+confirmation counts as the stored selection.
+
+**`display-status`** (`nitropiectl display status --json`). The request payload
+is empty. The result:
+
+```json
+{
+  "outputs": [
+    { "name": "HDMI-A-1", "card": "/dev/dri/card1", "connected": true,
+      "index": 0,
+      "preferred": { "id": "1920x1080@60.00", "width": 1920, "height": 1080,
+                     "refreshMilliHz": 60000, "interlaced": false },
+      "modes": [ { "id": "1920x1080@60.00", "width": 1920, "height": 1080,
+                   "refreshMilliHz": 60000, "interlaced": false } ] }
+  ],
+  "cap": { "width": 1920, "height": 1080 },
+  "capIgnored": false,
+  "defaultMode": "1920x1080@60.00",
+  "stored": { "output": "HDMI-A-1", "mode": "1920x1080@60.00",
+              "updatedBy": "<profile id>", "updatedAt": "<RFC 3339>" },
+  "pending": { "output": "HDMI-A-1", "mode": "1280x720@60.00",
+               "remainingMs": 7500 },
+  "device": { "output": { "name": "HDMI-A-1", "card": "/dev/dri/card1",
+                          "index": 0 },
+              "mode": { "id": "1920x1080@60.00", "width": 1920,
+                        "height": 1080, "refreshMilliHz": 60000,
+                        "interlaced": false },
+              "validModes": [ "..." ] },
+  "problem": null
+}
+```
+
+`index` is the 0-based position among the connected connectors of the card (the
+SDL display index and RetroArch `video_monitor_index`), `null` for a
+disconnected output; `preferred` is `null` when the monitor flags none. `cap`,
+`defaultMode`, `stored` and `pending` are `null` when absent (`stored` and
+`pending` stay `null` until the device selection is persisted). `device` is
+`null` when no output is connected or the output has no usable mode, and
+`problem` then says why. A failure to read the card is a refused response.
+
+**`display-resolve`** (`nitropiectl display resolve --prefer <preference>
+[--accept any|WxH,WxH...] --json`). The request payload carries `prefer`
+(required) and `accept` (optional list of `{ "width", "height" }`; absent means
+any, an empty list is refused). `accept` narrows the candidates of exact and
+`max:` preferences; `default` ignores it. The result:
+
+```json
+{ "output": { "name": "HDMI-A-1", "card": "/dev/dri/card1", "index": 0 },
+  "mode": { "id": "1280x720@60.00", "width": 1280, "height": 720,
+            "refreshMilliHz": 60000, "interlaced": false },
+  "reason": "max" }
+```
+
+`reason` is `exact`, `max`, `default` or `fallback`. A malformed `prefer`,
+`accept` or a missing connected output is a refused response (exit code 2 of
+`nitropiectl`).
 
 ## Requirements
 

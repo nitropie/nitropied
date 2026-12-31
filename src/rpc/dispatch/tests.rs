@@ -60,6 +60,7 @@ fn session_status_reports_the_live_child_and_the_empty_state() {
         now: "2026-01-01T00:00:00Z",
         bluetooth: &crate::bluetooth::NoBluetooth,
         wifi: &crate::wifi::NoWifi,
+        display: &crate::display::NoDisplay,
     };
     let response = session_status(&context, &LiveAuthority::default());
     assert_eq!(response.status, Status::Ok);
@@ -677,6 +678,7 @@ fn dispatch_bluetooth_at(
         now: "2026-01-01T00:00:00Z",
         bluetooth: control,
         wifi: &crate::wifi::NoWifi,
+        display: &crate::display::NoDisplay,
     };
     let dispatched = dispatch(
         cred,
@@ -1069,6 +1071,7 @@ fn dispatch_wifi(request: &RpcRequest, control: &RecordingWifi) -> RpcResponse {
         now: "2026-01-01T00:00:00Z",
         bluetooth: &crate::bluetooth::NoBluetooth,
         wifi: control,
+        display: &crate::display::NoDisplay,
     };
     let dispatched = dispatch(
         &cred(1000, 4242),
@@ -1413,6 +1416,7 @@ fn dispatch_refuses_duplicate_and_full_rpc_history_before_mutating() {
         now: DS_NOW,
         bluetooth: &crate::bluetooth::NoBluetooth,
         wifi: &crate::wifi::NoWifi,
+        display: &crate::display::NoDisplay,
     };
     let request = RpcRequest::new(
         "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),

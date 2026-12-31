@@ -49,6 +49,13 @@ nitropiectl \- manage profiles, Bluetooth and Wi-Fi on a running nitropied
 .br
 .B nitropiectl
 [\fIOPTIONS\fR] \fBwifi forget\fR \fISSID\fR
+.br
+.B nitropiectl
+[\fIOPTIONS\fR] \fBdisplay status\fR
+.br
+.B nitropiectl
+[\fIOPTIONS\fR] \fBdisplay resolve\fR \fB\-\-prefer\fR \fIPREFERENCE\fR
+[\fB\-\-accept\fR \fISIZES\fR]
 .SH DESCRIPTION
 .B nitropiectl
 is a strict client of the \fBnitropied\fR Unix socket. It never opens the device
@@ -128,6 +135,23 @@ Disconnect the current network.
 .TP
 .B wifi forget \fISSID\fR
 Remove every saved block of the network and persist the configuration.
+.TP
+.B display status
+Show the video outputs of the KMS card with their modes, the cap, the stored
+and pending selection and the effective device output and mode. In JSON format
+the complete \fBdisplay\-status\fR payload is printed. Any profile may read it.
+.TP
+.B display resolve \-\-prefer \fIPREFERENCE\fR [\-\-accept \fISIZES\fR]
+Resolve a preference to one output and mode, as an emulator launch would. The
+command is read\-only; nitropied alone resolves modes and never applies one.
+\fIPREFERENCE\fR is \fBdefault\fR, an exact canonical mode id such as
+\fB1920x1080@59.94\fR (hertz with two decimals, \fBi\fR suffix for
+interlaced) or \fBmax:\fIWxH\fR. A preference that is not valid on the
+current display resolves to the device mode with the reason \fBfallback\fR.
+.SH DISPLAY ACCEPT LISTS
+\fB\-\-accept\fR takes \fBany\fR (the default, every valid mode) or a
+comma\-separated list of \fIWxH\fR sizes the caller can use. It narrows the
+choice of exact and \fBmax:\fR preferences.
 .SH BLUETOOTH TARGETS
 Device commands accept either a canonical BlueZ object path such as
 \fI/org/bluez/hci0/dev_AA\fR or a MAC address such as \fIAA:BB:CC:DD:EE:FF\fR.
@@ -153,6 +177,13 @@ is the default otherwise. The option applies to every command, including
 \fBbluetooth status\fR, \fBwifi status\fR and the device and Wi-Fi actions;
 actions print \fIaccepted\fR in table format and the daemon's result object in
 JSON format.
+.TP
+.B \-\-json
+Same as \fB\-\-format json\fR.
+.TP
+.B \-\-prefer \fIPREFERENCE\fR, \-\-accept \fIANY|WxH,...\fR
+Preference and usable sizes of \fBdisplay resolve\fR. Only valid for that
+command.
 .TP
 .B \-\-passphrase\-stdin
 Read the Wi-Fi passphrase from standard input. Only valid for

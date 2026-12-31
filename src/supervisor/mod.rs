@@ -102,6 +102,7 @@ pub(crate) struct Supervisor {
     wifi: std::sync::Arc<crate::wifi::WifiHandle>,
     _wifi_worker: crate::wifi::WifiWorker,
     hardware: HardwareState,
+    display: Box<dyn crate::display::DisplayControl>,
 }
 
 /// A legacy switch request must never move a Guest session: selecting Guest

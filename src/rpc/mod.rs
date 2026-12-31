@@ -15,8 +15,8 @@ mod server;
 mod wire;
 
 pub use auth::{
-    authorize_subscribe, cgroup_is_inside, cgroup_text_is_inside, check_live_identity,
-    read_own_cgroup, requested_topics, LiveAuthority, PeerCred, SessionTrust,
+    authorize_display, authorize_subscribe, cgroup_is_inside, cgroup_text_is_inside,
+    check_live_identity, read_own_cgroup, requested_topics, LiveAuthority, PeerCred, SessionTrust,
 };
 pub use client::call;
 pub(crate) use dispatch::RequestReplay;

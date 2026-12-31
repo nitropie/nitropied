@@ -79,6 +79,8 @@ struct Spec {
     #[serde(default)]
     templates: Vec<Artifact>,
     migrator_exec: String,
+    #[serde(default)]
+    display: Option<crate::display::DisplaySpec>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -147,6 +149,7 @@ pub struct Derived {
     pub seed_defaults: Vec<SettingValue>,
     pub migrator_exec: String,
     pub templates: Vec<Artifact>,
+    pub display: crate::display::DisplayConfig,
     /// Projected from `device.db` by `bind_users` before preparation runs.
     pub profiles: Vec<DerivedProfile>,
 }
@@ -262,6 +265,7 @@ impl Derived {
         validate_settings(&config.spec.seed_defaults, "seedDefaults")?;
         validate_templates(&config.spec.templates)?;
         validate_migrator_exec(&config.spec.migrator_exec)?;
+        let display = crate::display::DisplayConfig::from_spec(config.spec.display)?;
 
         Ok(Self {
             metadata_name: config.metadata.name,
@@ -280,6 +284,7 @@ impl Derived {
             seed_defaults: config.spec.seed_defaults,
             migrator_exec: config.spec.migrator_exec,
             templates: config.spec.templates,
+            display,
             profiles: Vec::new(),
         })
     }

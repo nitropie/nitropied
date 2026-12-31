@@ -314,6 +314,7 @@ fn chooser_and_onboarding_may_subscribe_but_not_mutate() {
             now: "2026-01-01T00:00:00Z",
             bluetooth: &crate::bluetooth::NoBluetooth,
             wifi: &crate::wifi::NoWifi,
+            display: &crate::display::NoDisplay,
         };
         let dispatched = dispatch(
             &cred(1000, 4242),

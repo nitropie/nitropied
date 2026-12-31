@@ -16,6 +16,7 @@ pub(crate) mod cleanup;
 pub mod config;
 pub mod ctl;
 pub mod device;
+pub mod display;
 pub mod domain;
 pub(crate) mod error;
 pub(crate) mod events;

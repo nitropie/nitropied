@@ -884,5 +884,7 @@ pub fn install_wakeup_handler(fd: RawFd) -> io::Result<()> {
     Ok(())
 }
 
+pub(crate) mod drm;
+
 #[cfg(test)]
 mod tests;

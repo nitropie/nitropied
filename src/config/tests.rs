@@ -753,3 +753,48 @@ fn a_planned_profile_is_bound_from_the_local_layout_only() {
         .bind_planned_profile("not-a-uuid", "user", false)
         .is_err());
 }
+
+#[test]
+fn a_profile_config_without_display_has_no_cap_and_no_default_mode() {
+    let derived = parse(&config()).expect("parse");
+    assert_eq!(derived.display, crate::display::DisplayConfig::default());
+}
+
+#[test]
+fn spec_display_carries_the_cap_and_the_default_mode_into_the_layout() {
+    let mut value = config();
+    value["spec"]["display"] = json!({
+        "maxMode": { "width": 1920, "height": 1080 },
+        "defaultMode": "1920x1080@59.94"
+    });
+    let derived = parse(&value).expect("parse");
+    let cap = derived.display.max_mode.expect("cap");
+    assert_eq!((cap.width, cap.height), (1920, 1080));
+    assert_eq!(
+        derived.display.default_mode.expect("default").to_string(),
+        "1920x1080@59.94"
+    );
+    value["spec"]["display"] = json!({ "maxMode": null, "defaultMode": null });
+    assert_eq!(
+        parse(&value).expect("nulls").display,
+        crate::display::DisplayConfig::default()
+    );
+}
+
+#[test]
+fn invalid_spec_display_is_rejected_at_parse_time() {
+    let cases = [
+        json!({ "maxMode": { "width": 0, "height": 1080 } }),
+        json!({ "maxMode": { "width": 1920, "height": 0 } }),
+        json!({ "maxMode": { "width": 1920 } }),
+        json!({ "defaultMode": "1920x1080" }),
+        json!({ "defaultMode": "preferred" }),
+        json!({ "colorDepth": 24 }),
+        json!("1920x1080"),
+    ];
+    for case in cases {
+        let mut value = config();
+        value["spec"]["display"] = case.clone();
+        assert!(parse(&value).is_err(), "{case} must be rejected");
+    }
+}

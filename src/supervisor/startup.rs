@@ -118,6 +118,11 @@ impl Supervisor {
         let daemon_uid = sys::geteuid();
         let trust =
             rpc::SessionTrust::new(daemon_uid, opts.session_uid, opts.session_cgroup.clone());
+        let display: Box<dyn crate::display::DisplayControl> =
+            Box::new(crate::display::LiveDisplay::new(
+                base.display.clone(),
+                Box::new(crate::display::KernelDrm::default()),
+            ));
         let mut supervisor = Supervisor {
             opts,
             base,
@@ -144,6 +149,7 @@ impl Supervisor {
             wifi,
             _wifi_worker: wifi_worker,
             hardware,
+            display,
         };
         supervisor.refresh()?;
         // The same descriptor is downgraded in place before any child exists.

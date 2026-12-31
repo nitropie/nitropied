@@ -129,6 +129,20 @@ pub fn check_live_identity(live: &LiveAuthority, source: &str, nonce: &str) -> R
     Ok(())
 }
 
+/// Display status and resolution are read-only and describe the hardware, so
+/// every profile may ask, including Guest, and so may the emulators and tools
+/// the session starts. Only the uid gate applies: the daemon user, the session
+/// user and root.
+pub fn authorize_display(cred: &PeerCred, trust: &SessionTrust) -> Result<(), Refusal> {
+    if trust.allows_uid(cred.uid) {
+        Ok(())
+    } else {
+        Err(Refusal(
+            "rpc peer uid is not the daemon user, the session user or root".to_string(),
+        ))
+    }
+}
+
 fn device_settings_scope(request: &RpcRequest) -> Result<&str, Refusal> {
     let scope = request
         .payload
