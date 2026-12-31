@@ -1,8 +1,8 @@
 use crate::protocol::Action;
 use crate::rpc::auth::{
-    authorize, authorize_device_settings_with_cgroup, authorize_hardware_with_cgroup,
-    authorize_subscribe, authorize_with_cgroup, cgroup_is_inside, cgroup_text_is_inside,
-    check_live_identity, requested_topics, LiveAuthority, SessionTrust,
+    authorize, authorize_device_settings_with_cgroup, authorize_display_admin_with_cgroup,
+    authorize_hardware_with_cgroup, authorize_subscribe, authorize_with_cgroup, cgroup_is_inside,
+    cgroup_text_is_inside, check_live_identity, requested_topics, LiveAuthority, SessionTrust,
 };
 use crate::rpc::dispatch::{dispatch, Dispatched, LiveContext};
 use crate::rpc::wire::{Op, RpcPayload, RpcRequest, Status, Topic};
@@ -10,7 +10,7 @@ use std::path::Path;
 
 use crate::rpc::tests::{
     cred, device_settings_db, device_settings_request, live_with, request, subscribe_request,
-    trust, DS_ADMIN,
+    trust, DS_ADMIN, DS_USER,
 };
 
 fn distinct_trust() -> SessionTrust {
@@ -385,4 +385,174 @@ fn a_permanent_profile_may_subscribe_and_an_unknown_one_may_not() {
     assert!(err.0.contains("not a permanent profile"), "{}", err.0);
 
     let _ = std::fs::remove_dir_all(&root);
+}
+
+fn display_apply_request(source: &str) -> RpcRequest {
+    let mut request = device_settings_request("display-apply", source, None);
+    request.payload.output = Some("HDMI-A-1".to_string());
+    request.payload.mode = Some("1280x720@60.00".to_string());
+    request
+}
+
+fn display_admin(
+    uid: u32,
+    pid: i32,
+    live: &LiveAuthority,
+    request: &RpcRequest,
+    database: &Path,
+    inside: bool,
+) -> Result<String, String> {
+    authorize_display_admin_with_cgroup(
+        &cred(uid, pid),
+        &distinct_trust(),
+        live,
+        request,
+        database,
+        inside,
+    )
+    .map_err(|err| err.0)
+}
+
+#[test]
+fn display_changes_are_admin_only_inside_the_session_and_operator_outside() {
+    let (root, database) = device_settings_db("display-admin");
+    let live = live_with(DS_ADMIN, 4242);
+    let admin = display_apply_request(DS_ADMIN);
+
+    assert_eq!(
+        display_admin(2000, 4242, &live, &admin, &database, true),
+        Ok(DS_ADMIN.to_string()),
+        "a session admin is recorded by profile id"
+    );
+    assert_eq!(
+        display_admin(0, 1, &LiveAuthority::default(), &admin, &database, true),
+        Ok("operator".to_string()),
+        "root is the operator even inside the service"
+    );
+    assert_eq!(
+        display_admin(1000, 1, &LiveAuthority::default(), &admin, &database, false),
+        Ok("operator".to_string()),
+        "the daemon user outside the session cgroup is an operator"
+    );
+
+    let refused = [
+        (
+            2000,
+            4242,
+            live_with(DS_USER, 4242),
+            display_apply_request(DS_USER),
+            "only an admin profile may change the display",
+        ),
+        (
+            2000,
+            4242,
+            live_with(crate::domain::GUEST_PROFILE_ID, 4242),
+            display_apply_request(crate::domain::GUEST_PROFILE_ID),
+            "the Guest profile may not change the display",
+        ),
+        (
+            2000,
+            4242,
+            live_with(crate::protocol::CHOOSER_SOURCE, 4242),
+            display_apply_request(crate::protocol::CHOOSER_SOURCE),
+            "the chooser may not change the display",
+        ),
+        (
+            2000,
+            4242,
+            live_with(crate::protocol::ONBOARDING_SOURCE, 4242),
+            display_apply_request(crate::protocol::ONBOARDING_SOURCE),
+            "onboarding may not change the display",
+        ),
+        (
+            2000,
+            4243,
+            live.clone(),
+            admin.clone(),
+            "rpc peer pid is not the live session child",
+        ),
+        (
+            2000,
+            4242,
+            LiveAuthority::default(),
+            admin.clone(),
+            "no live session child is running",
+        ),
+        (
+            1000,
+            4242,
+            live.clone(),
+            admin.clone(),
+            "rpc peer uid is not the session user",
+        ),
+        (
+            3000,
+            4242,
+            live.clone(),
+            admin.clone(),
+            "rpc peer uid is not the daemon user, the session user or root",
+        ),
+        (
+            2000,
+            4242,
+            live_with("99999999-9999-4999-8999-999999999999", 4242),
+            display_apply_request("99999999-9999-4999-8999-999999999999"),
+            "the display source is not a permanent profile",
+        ),
+    ];
+    for (uid, pid, live, request, expected) in refused {
+        assert_eq!(
+            display_admin(uid, pid, &live, &request, &database, true),
+            Err(expected.to_string()),
+            "{expected}"
+        );
+    }
+
+    let mut wrong_nonce = display_apply_request(DS_ADMIN);
+    wrong_nonce.session_nonce = Some("0".repeat(32));
+    assert!(display_admin(2000, 4242, &live, &wrong_nonce, &database, true).is_err());
+    let mut wrong_source = display_apply_request(DS_USER);
+    wrong_source.source_profile_id = Some(DS_USER.to_string());
+    assert!(
+        display_admin(2000, 4242, &live, &wrong_source, &database, true).is_err(),
+        "a live child registered as the admin cannot act as another profile"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn only_display_topics_need_just_the_uid_gate_to_subscribe() {
+    let distinct = distinct_trust();
+    let database = Path::new("/nonexistent/device.db");
+    let display = subscribe_request(&["display"]);
+    assert_eq!(
+        authorize_subscribe(
+            &cred(2000, 1),
+            &distinct,
+            &LiveAuthority::default(),
+            &display,
+            database
+        )
+        .unwrap(),
+        vec![Topic::Display]
+    );
+    assert!(authorize_subscribe(
+        &cred(3000, 1),
+        &distinct,
+        &LiveAuthority::default(),
+        &display,
+        database
+    )
+    .is_err());
+    let inside = trust(2000);
+    let mixed = subscribe_request(&["display", "wifi"]);
+    let live = LiveAuthority::default();
+    assert!(
+        authorize_subscribe(&cred(2000, 1), &inside, &live, &display, database).is_ok(),
+        "a display-only subscription needs no live child"
+    );
+    assert!(
+        authorize_subscribe(&cred(2000, 1), &inside, &live, &mixed, database).is_err(),
+        "a mixed subscription needs the hardware gate"
+    );
 }

@@ -103,6 +103,9 @@ USAGE:
     nitropiectl [OPTIONS] wifi forget <ssid>
     nitropiectl [OPTIONS] display status
     nitropiectl [OPTIONS] display resolve --prefer <preference> [--accept <sizes>]
+    nitropiectl [OPTIONS] display apply --output <name> --mode <id>
+    nitropiectl [OPTIONS] display confirm
+    nitropiectl [OPTIONS] display revert
 
 COMMANDS:
     status                       Show whether a live session child is running.
@@ -140,6 +143,12 @@ COMMANDS:
     display resolve              Resolve a preference to one output and mode,
                                  as an emulator launch would. Read-only; the
                                  daemon alone resolves modes.
+    display apply                Try a mode on a connected output. The change
+                                 is effective for 10 seconds and reverts
+                                 unless 'display confirm' arrives. Admin only.
+    display confirm              Store the pending change as the device
+                                 selection. Admin only.
+    display revert               Drop the pending change. Admin only.
 
 DISPLAY PREFERENCES:
     default                      The device mode.
@@ -171,6 +180,8 @@ OPTIONS:
     --prefer <preference>        The preference of 'display resolve'.
     --accept <any|WxH[,WxH...]>  The sizes the caller can use. Only valid for
                                  'display resolve'.
+    --output <name>              The output of 'display apply'.
+    --mode <WxH@R[i]>            The mode id of 'display apply'.
     --json                       Same as '--format json'.
     --passphrase-stdin           Read the Wi-Fi passphrase from stdin. Only
                                  valid for 'wifi connect'; a passphrase cannot

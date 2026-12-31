@@ -975,7 +975,7 @@ fn migration_from_v1_lands_on_the_current_schema_with_all_backups() {
             .expect("sequence");
         assert_eq!(restored, sequence);
     }
-    assert_migrated_lands_on_the_current_schema(&path, &root, &fresh_root, &[1, 2, 3, 4]);
+    assert_migrated_lands_on_the_current_schema(&path, &root, &fresh_root, &[1, 2, 3, 4, 5]);
     let _ = std::fs::remove_dir_all(&root);
     let _ = std::fs::remove_dir_all(&fresh_root);
 }
@@ -1036,7 +1036,7 @@ fn migration_from_v2_lands_on_the_current_schema_with_all_backups() {
             .expect("sequence");
         assert_eq!(restored, sequence);
     }
-    assert_migrated_lands_on_the_current_schema(&path, &root, &fresh_root, &[2, 3, 4]);
+    assert_migrated_lands_on_the_current_schema(&path, &root, &fresh_root, &[2, 3, 4, 5]);
     let _ = std::fs::remove_dir_all(&root);
     let _ = std::fs::remove_dir_all(&fresh_root);
 }
@@ -1056,6 +1056,9 @@ fn create_v3_from_fresh(
     connection
         .execute("DROP TABLE device_state", [])
         .expect("drop the v4 table");
+    connection
+        .execute("DROP TABLE display_config", [])
+        .expect("drop the v6 table");
     connection
         .execute("DROP TABLE pending_profile_cleanups", [])
         .expect("drop the v5 table");
@@ -1081,8 +1084,30 @@ fn create_v4_from_fresh(
         .execute("DROP TABLE pending_profile_cleanups", [])
         .expect("drop the v5 table");
     connection
+        .execute("DROP TABLE display_config", [])
+        .expect("drop the v6 table");
+    connection
         .pragma_update(None, "user_version", 4)
         .expect("v4 version");
+    path
+}
+
+/// Builds the version-5 shape: the current schema minus display_config.
+fn create_v5_from_fresh(
+    root: &Path,
+    seeds: &[SettingValue],
+    users: &[NewUser],
+    now: &str,
+) -> PathBuf {
+    let path = Device::path_for(root);
+    Device::create(&path, seeds, users, now).expect("fresh database");
+    let connection = raw(&path);
+    connection
+        .execute("DROP TABLE display_config", [])
+        .expect("drop the v6 table");
+    connection
+        .pragma_update(None, "user_version", 5)
+        .expect("v5 version");
     path
 }
 
@@ -1120,7 +1145,7 @@ fn migration_from_v3_lands_on_the_current_schema_with_all_backups() {
             .expect("pending cleanup table");
         assert_eq!(cleanups, 0);
     }
-    assert_migrated_lands_on_the_current_schema(&path, &root, &fresh_root, &[3, 4]);
+    assert_migrated_lands_on_the_current_schema(&path, &root, &fresh_root, &[3, 4, 5]);
     let _ = std::fs::remove_dir_all(&root);
     let _ = std::fs::remove_dir_all(&fresh_root);
 }
@@ -1163,7 +1188,36 @@ fn migration_from_v4_lands_on_the_current_schema_with_all_backups() {
             .expect("device state kept");
         assert_eq!(device_state, 0);
     }
-    assert_migrated_lands_on_the_current_schema(&path, &root, &fresh_root, &[4]);
+    assert_migrated_lands_on_the_current_schema(&path, &root, &fresh_root, &[4, 5]);
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(&fresh_root);
+}
+
+#[test]
+fn migration_from_v5_adds_an_empty_display_config_and_keeps_the_data() {
+    let root = scratch("migrate-b-v5");
+    let fresh_root = scratch("migrate-b-v5-fresh");
+    let path = create_v5_from_fresh(
+        &root,
+        &[seed("Theme", "string", "linear")],
+        &passcode_users(),
+        NOW,
+    );
+
+    migrate(&path).expect("migrate from v5");
+
+    {
+        let connection = raw(&path);
+        let rows: i64 = connection
+            .query_row("SELECT COUNT(*) FROM display_config", [], |row| row.get(0))
+            .expect("display config table");
+        assert_eq!(rows, 0);
+        let users: i64 = connection
+            .query_row("SELECT COUNT(*) FROM users", [], |row| row.get(0))
+            .expect("users kept");
+        assert_eq!(users, 2);
+    }
+    assert_migrated_lands_on_the_current_schema(&path, &root, &fresh_root, &[5]);
     let _ = std::fs::remove_dir_all(&root);
     let _ = std::fs::remove_dir_all(&fresh_root);
 }

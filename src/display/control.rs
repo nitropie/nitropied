@@ -2,12 +2,12 @@
 //! output source, the declarative configuration and the stored selection.
 
 use super::resolve::{self, Answer, OutputRef, Selection};
-use super::{Accept, DisplayConfig, DrmSource, Mode, ModeId, Output, Preference, Size};
+use super::{Accept, DisplayConfig, Mode, ModeId, Output, Preference, Size};
 use crate::error::Refusal;
 use serde::{Deserialize, Serialize};
+use std::time::Instant;
 
-/// The confirmed device selection. Persistence arrives with the transaction
-/// ticket; until then the daemon reports none.
+/// The confirmed device selection, one row of `device.db`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StoredDisplay {
@@ -53,56 +53,58 @@ pub struct DisplayStatus {
     pub problem: Option<String>,
 }
 
+/// What changed in the transaction state since the last `take_change`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DisplayChange {
+    Initial,
+    Applied,
+    Confirmed,
+    Reverted,
+    Expired,
+}
+
+impl DisplayChange {
+    pub fn name(self) -> &'static str {
+        match self {
+            DisplayChange::Initial => "initial",
+            DisplayChange::Applied => "applied",
+            DisplayChange::Confirmed => "confirmed",
+            DisplayChange::Reverted => "reverted",
+            DisplayChange::Expired => "expired",
+        }
+    }
+}
+
+impl DisplayStatus {
+    /// The status before the first read, or when it cannot be read.
+    pub fn unavailable(problem: &str) -> Self {
+        Self {
+            outputs: Vec::new(),
+            cap: None,
+            cap_ignored: false,
+            default_mode: None,
+            stored: None,
+            pending: None,
+            device: None,
+            problem: Some(problem.to_string()),
+        }
+    }
+}
+
 pub trait DisplayControl: Send + Sync {
     fn status(&self) -> Result<DisplayStatus, Refusal>;
     fn resolve(&self, prefer: Preference, accept: &Accept) -> Result<Answer, Refusal>;
-}
-
-/// The daemon's display service.
-pub struct LiveDisplay {
-    config: DisplayConfig,
-    source: Box<dyn DrmSource>,
-}
-
-impl LiveDisplay {
-    pub fn new(config: DisplayConfig, source: Box<dyn DrmSource>) -> Self {
-        Self { config, source }
-    }
-
-    fn stored(&self) -> Option<StoredDisplay> {
-        None
-    }
-
-    fn pending(&self) -> Option<PendingTransaction> {
-        None
-    }
-}
-
-fn outputs(source: &dyn DrmSource) -> Result<Vec<Output>, Refusal> {
-    source
-        .outputs()
-        .map_err(|err| Refusal(format!("cannot read the display outputs: {err}")))
-}
-
-impl DisplayControl for LiveDisplay {
-    fn status(&self) -> Result<DisplayStatus, Refusal> {
-        let outputs = outputs(self.source.as_ref())?;
-        Ok(build_status(
-            outputs,
-            &self.config,
-            self.stored(),
-            self.pending(),
-        ))
-    }
-
-    fn resolve(&self, prefer: Preference, accept: &Accept) -> Result<Answer, Refusal> {
-        let outputs = outputs(self.source.as_ref())?;
-        let stored = self.stored();
-        let pending = self.pending();
-        let selection = effective_selection(stored.as_ref(), pending.as_ref());
-        resolve::resolve(&outputs, &self.config, selection, prefer, accept)
-            .map_err(|err| Refusal(err.to_string()))
-    }
+    /// Starts the confirmation window for `output` and `mode`.
+    fn apply(&self, output: &str, mode: &str) -> Result<DisplayStatus, Refusal>;
+    /// Persists the pending candidate as the device selection.
+    fn confirm(&self, actor: &str, now: &str) -> Result<DisplayStatus, Refusal>;
+    /// Drops the pending candidate; the stored selection is untouched.
+    fn revert(&self) -> Result<DisplayStatus, Refusal>;
+    /// Drops the pending candidate once its deadline has passed.
+    fn tick(&self);
+    fn take_change(&self) -> Option<DisplayChange>;
+    /// When the pending candidate expires, if one is pending.
+    fn next_deadline(&self) -> Option<Instant>;
 }
 
 pub(super) fn build_status(
@@ -158,12 +160,38 @@ pub(super) fn effective_selection<'a>(
 /// request is refused.
 pub struct NoDisplay;
 
+fn no_backend<T>() -> Result<T, Refusal> {
+    Err(Refusal("no display backend is available".to_string()))
+}
+
 impl DisplayControl for NoDisplay {
     fn status(&self) -> Result<DisplayStatus, Refusal> {
-        Err(Refusal("no display backend is available".to_string()))
+        no_backend()
     }
 
     fn resolve(&self, _prefer: Preference, _accept: &Accept) -> Result<Answer, Refusal> {
-        Err(Refusal("no display backend is available".to_string()))
+        no_backend()
+    }
+
+    fn apply(&self, _output: &str, _mode: &str) -> Result<DisplayStatus, Refusal> {
+        no_backend()
+    }
+
+    fn confirm(&self, _actor: &str, _now: &str) -> Result<DisplayStatus, Refusal> {
+        no_backend()
+    }
+
+    fn revert(&self) -> Result<DisplayStatus, Refusal> {
+        no_backend()
+    }
+
+    fn tick(&self) {}
+
+    fn take_change(&self) -> Option<DisplayChange> {
+        None
+    }
+
+    fn next_deadline(&self) -> Option<Instant> {
+        None
     }
 }

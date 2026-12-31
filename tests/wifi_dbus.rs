@@ -2221,12 +2221,14 @@ fn handle_request(
     {
         return match rpc::authorize_subscribe(cred, &trust, live, request, device_db) {
             Ok(topics) => {
+                let display_latest = RwLock::new(rpc::unavailable_display_snapshot());
                 let snapshots: serde_json::Map<String, serde_json::Value> = topics
                     .iter()
                     .map(|topic| {
                         let value = match topic {
-                            Topic::Wifi => latest,
-                            Topic::Bluetooth => bluetooth_latest,
+                            Topic::Wifi => &**latest,
+                            Topic::Bluetooth => &**bluetooth_latest,
+                            Topic::Display => &display_latest,
                         };
                         (
                             topic.name().to_string(),

@@ -49,6 +49,7 @@ impl Drop for HardwareWake {
 struct HardwareLatest {
     bluetooth: serde_json::Value,
     wifi: serde_json::Value,
+    display: serde_json::Value,
 }
 
 #[derive(Clone)]
@@ -61,6 +62,7 @@ fn topic_bit(topic: rpc::Topic) -> u64 {
     match topic {
         rpc::Topic::Bluetooth => 1,
         rpc::Topic::Wifi => 2,
+        rpc::Topic::Display => 4,
     }
 }
 
@@ -70,6 +72,7 @@ impl HardwareSnapshots {
             latest: std::sync::Arc::new(std::sync::RwLock::new(HardwareLatest {
                 bluetooth: rpc::unavailable_bluetooth_snapshot(),
                 wifi: rpc::unavailable_wifi_snapshot(),
+                display: rpc::unavailable_display_snapshot(),
             })),
             dirty: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
         }
@@ -80,10 +83,12 @@ impl HardwareSnapshots {
             Ok(value) => match topic {
                 rpc::Topic::Bluetooth => value.bluetooth.clone(),
                 rpc::Topic::Wifi => value.wifi.clone(),
+                rpc::Topic::Display => value.display.clone(),
             },
             Err(_) => match topic {
                 rpc::Topic::Bluetooth => rpc::unavailable_bluetooth_snapshot(),
                 rpc::Topic::Wifi => rpc::unavailable_wifi_snapshot(),
+                rpc::Topic::Display => rpc::unavailable_display_snapshot(),
             },
         }
     }
@@ -93,6 +98,7 @@ impl HardwareSnapshots {
             match topic {
                 rpc::Topic::Bluetooth => value.bluetooth = snapshot,
                 rpc::Topic::Wifi => value.wifi = snapshot,
+                rpc::Topic::Display => value.display = snapshot,
             }
             self.dirty
                 .fetch_or(topic_bit(topic), std::sync::atomic::Ordering::SeqCst);
@@ -101,14 +107,10 @@ impl HardwareSnapshots {
 
     fn take_dirty(&self) -> Vec<rpc::Topic> {
         let bits = self.dirty.swap(0, std::sync::atomic::Ordering::SeqCst);
-        let mut topics = Vec::new();
-        if bits & topic_bit(rpc::Topic::Bluetooth) != 0 {
-            topics.push(rpc::Topic::Bluetooth);
-        }
-        if bits & topic_bit(rpc::Topic::Wifi) != 0 {
-            topics.push(rpc::Topic::Wifi);
-        }
-        topics
+        rpc::Topic::ALL
+            .into_iter()
+            .filter(|topic| bits & topic_bit(*topic) != 0)
+            .collect()
     }
 }
 
@@ -125,10 +127,15 @@ impl HardwareState {
         };
         state.publish(rpc::Topic::Bluetooth, rpc::unavailable_bluetooth_snapshot())?;
         state.publish(rpc::Topic::Wifi, rpc::unavailable_wifi_snapshot())?;
+        state.publish(rpc::Topic::Display, rpc::unavailable_display_snapshot())?;
         Ok(state)
     }
 
-    fn publish(&self, topic: rpc::Topic, snapshot: serde_json::Value) -> Result<(), Refusal> {
+    pub(super) fn publish(
+        &self,
+        topic: rpc::Topic,
+        snapshot: serde_json::Value,
+    ) -> Result<(), Refusal> {
         self.snapshots.publish(topic, snapshot);
         self.wake.notify()
     }
@@ -180,6 +187,49 @@ pub(super) fn service_hardware_wake(
         server.broadcast(topic, &state.snapshots.get(topic), now);
     }
     Ok(())
+}
+
+/// Expires a pending display change whose deadline passed and returns the
+/// display snapshot to publish after any apply, confirm, revert or expiry.
+pub(super) fn display_update(
+    display: &dyn crate::display::DisplayControl,
+) -> Result<Option<serde_json::Value>, Refusal> {
+    display.tick();
+    let Some(change) = display.take_change() else {
+        return Ok(None);
+    };
+    let snapshot = match display.status() {
+        Ok(status) => serde_json::to_value(&status),
+        Err(err) => serde_json::to_value(crate::display::DisplayStatus::unavailable(&err.0)),
+    }
+    .map_err(|err| Refusal(format!("cannot encode the display snapshot: {err}")))?;
+    log_event("display-changed", display_event_fields(change, &snapshot));
+    Ok(Some(snapshot))
+}
+
+fn display_event_fields(
+    change: crate::display::DisplayChange,
+    snapshot: &serde_json::Value,
+) -> serde_json::Value {
+    serde_json::json!({
+        "change": change.name(),
+        "pending": snapshot.get("pending"),
+        "stored": snapshot.get("stored"),
+        "problem": snapshot.get("problem"),
+    })
+}
+
+/// The poll timeout, shortened so the loop wakes at a pending display
+/// change's deadline.
+pub(super) fn display_timeout(
+    display: &dyn crate::display::DisplayControl,
+    timeout: Duration,
+    now: Instant,
+) -> Duration {
+    match display.next_deadline() {
+        Some(deadline) => timeout.min(deadline.saturating_duration_since(now)),
+        None => timeout,
+    }
 }
 
 #[derive(Debug)]

@@ -1062,10 +1062,7 @@ fn status_round_trips_through_json_for_the_clients() {
 
 #[test]
 fn a_failing_source_is_a_refusal_not_an_empty_status() {
-    let live = LiveDisplay::new(
-        DisplayConfig::default(),
-        Box::new(FakeDrm(Err("boom".into()))),
-    );
+    let live = fakes::live(DisplayConfig::default(), FakeDrm(Err("boom".into())));
     let err = live.status().expect_err("status");
     assert_eq!(err.0, "cannot read the display outputs: boom");
     let err = live
@@ -1076,15 +1073,15 @@ fn a_failing_source_is_a_refusal_not_an_empty_status() {
 
 #[test]
 fn the_live_service_answers_from_its_source_and_configuration() {
-    let live = LiveDisplay::new(
+    let live = fakes::live(
         config(Some(size(1280, 720)), None),
-        Box::new(FakeDrm(Ok(vec![monitor()]))),
+        FakeDrm(Ok(vec![monitor()])),
     );
     let status = live.status().unwrap();
     assert_eq!(status.device.unwrap().mode.id.to_string(), "1280x720@60.00");
     let answer = live.resolve(Preference::Default, &Accept::Any).unwrap();
     assert_eq!(answer.mode.id.to_string(), "1280x720@60.00");
-    let none = LiveDisplay::new(DisplayConfig::default(), Box::new(FakeDrm(Ok(vec![]))));
+    let none = fakes::live(DisplayConfig::default(), FakeDrm(Ok(vec![])));
     assert_eq!(
         none.resolve(Preference::Default, &Accept::Any)
             .unwrap_err()

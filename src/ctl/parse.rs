@@ -60,6 +60,8 @@ fn parse_options(args: &[String]) -> Result<Option<ParsedOptions>, Refusal> {
             "--passphrase-stdin" => passphrase_stdin = true,
             "--prefer" => display.prefer = Some(next_value(args, &mut index, "--prefer")?),
             "--accept" => display.accept = Some(next_value(args, &mut index, "--accept")?),
+            "--output" => display.output = Some(next_value(args, &mut index, "--output")?),
+            "--mode" => display.mode = Some(next_value(args, &mut index, "--mode")?),
             "--json" => format = Some(Format::Json),
             "-F" | "--format" => {
                 let value = next_value(args, &mut index, "--format")?;
@@ -251,9 +253,7 @@ fn validate_options(
     command: &Command,
 ) -> Result<(), Refusal> {
     if display_options.any() && !matches!(command, Command::Display(_)) {
-        return Err(Refusal(
-            "--prefer and --accept are only valid for 'display resolve'".to_string(),
-        ));
+        return Err(Refusal(display::MISPLACED_OPTIONS.to_string()));
     }
     if name.is_some() && !matches!(command, Command::List) {
         return Err(Refusal(

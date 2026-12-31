@@ -3,7 +3,7 @@
 //!
 //! The file lives under the session root, next to no profile home, and is
 //! created with mode 0600. SQLite runs in WAL mode with `foreign_keys = ON` and
-//! `user_version = 5`. Every invariant the epic states lives in the schema, so
+//! `user_version = 6`. Every invariant the epic states lives in the schema, so
 //! the database refuses invalid states even when a caller forgets a check; the
 //! functions here never weaken that with application-side shortcuts.
 //!
@@ -55,6 +55,7 @@ fn ignore_row(_: &Row<'_>) -> rusqlite::Result<()> {
 }
 
 mod cleanups;
+mod display;
 mod reset;
 mod schema;
 mod settings;
@@ -64,6 +65,7 @@ use reset::cleanup;
 use schema::{backup_exists, configure, create_at};
 
 pub use cleanups::PendingCleanup;
+pub use display::{DeviceDisplayStore, ACTOR_OPERATOR};
 pub use schema::{migrate, PENDING_WIPE_KEY, SCHEMA_VERSION};
 pub use settings::{DeviceSettingsUpdate, RevisionRow, SettingRow};
 pub use users::{NewUser, PasscodeUpdate, UserRow};
@@ -151,6 +153,7 @@ impl Device {
             "scope_heads",
             "device_state",
             "pending_profile_cleanups",
+            "display_config",
         ] {
             let found: Option<String> = self
                 .connection

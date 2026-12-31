@@ -56,6 +56,15 @@ nitropiectl \- manage profiles, Bluetooth and Wi-Fi on a running nitropied
 .B nitropiectl
 [\fIOPTIONS\fR] \fBdisplay resolve\fR \fB\-\-prefer\fR \fIPREFERENCE\fR
 [\fB\-\-accept\fR \fISIZES\fR]
+.br
+.B nitropiectl
+[\fIOPTIONS\fR] \fBdisplay apply\fR \fB\-\-output\fR \fINAME\fR \fB\-\-mode\fR \fIMODE\fR
+.br
+.B nitropiectl
+[\fIOPTIONS\fR] \fBdisplay confirm\fR
+.br
+.B nitropiectl
+[\fIOPTIONS\fR] \fBdisplay revert\fR
 .SH DESCRIPTION
 .B nitropiectl
 is a strict client of the \fBnitropied\fR Unix socket. It never opens the device
@@ -148,6 +157,26 @@ command is read\-only; nitropied alone resolves modes and never applies one.
 \fB1920x1080@59.94\fR (hertz with two decimals, \fBi\fR suffix for
 interlaced) or \fBmax:\fIWxH\fR. A preference that is not valid on the
 current display resolves to the device mode with the reason \fBfallback\fR.
+.TP
+.B display apply \-\-output \fINAME\fR \-\-mode \fIMODE\fR
+Try a mode on a connected output. nitropied checks the choice against the live
+outputs and the cap, then reports it as the effective mode for 10 seconds
+(\fBdisplay\-apply\fR). Nothing is stored until \fBdisplay confirm\fR. Only
+one change can be pending. The daemon drops an unconfirmed change 15 seconds
+after the apply. Admin only: root and operators outside the session cgroup, or
+an admin profile of the running session.
+.TP
+.B display confirm
+Store the pending change as the device selection (\fBdisplay\-confirm\fR).
+Refused when nothing is pending or the change expired. Admin only.
+.TP
+.B display revert
+Drop the pending change and keep the stored selection (\fBdisplay\-revert\fR).
+Refused when nothing is pending. Admin only.
+.PP
+Clients that follow the display subscribe to the \fBdisplay\fR topic of the
+daemon socket next to \fBbluetooth\fR and \fBwifi\fR; it publishes the
+\fBdisplay\-status\fR payload after every apply, confirm, revert and expiry.
 .SH DISPLAY ACCEPT LISTS
 \fB\-\-accept\fR takes \fBany\fR (the default, every valid mode) or a
 comma\-separated list of \fIWxH\fR sizes the caller can use. It narrows the
@@ -183,6 +212,10 @@ Same as \fB\-\-format json\fR.
 .TP
 .B \-\-prefer \fIPREFERENCE\fR, \-\-accept \fIANY|WxH,...\fR
 Preference and usable sizes of \fBdisplay resolve\fR. Only valid for that
+command.
+.TP
+.B \-\-output \fINAME\fR, \-\-mode \fIMODE\fR
+Output name and canonical mode id of \fBdisplay apply\fR. Only valid for that
 command.
 .TP
 .B \-\-passphrase\-stdin

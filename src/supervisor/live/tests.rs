@@ -341,3 +341,122 @@ fn hardware_snapshots_publish_each_topic_and_track_dirty_bits() {
     dirty.sort_by_key(|topic| topic.name());
     assert_eq!(dirty, vec![rpc::Topic::Bluetooth, rpc::Topic::Wifi]);
 }
+
+fn display_service() -> (
+    crate::display::LiveDisplay,
+    crate::display::fakes::ManualClock,
+) {
+    use crate::display::fakes::{monitor, FakeDrm, ManualClock, MemoryStore};
+    let clock = ManualClock::new();
+    let live = crate::display::LiveDisplay::new(
+        crate::display::DisplayConfig::default(),
+        Box::new(FakeDrm(Ok(vec![monitor()]))),
+        Box::new(MemoryStore::default()),
+        Box::new(clock.clone()),
+    );
+    (live, clock)
+}
+
+#[test]
+fn the_display_topic_is_published_with_its_own_dirty_bit() {
+    let snapshots = HardwareSnapshots::new();
+    assert_eq!(
+        snapshots.get(rpc::Topic::Display),
+        rpc::unavailable_display_snapshot()
+    );
+    let display = serde_json::json!({"problem": null, "marker": 1});
+    snapshots.publish(rpc::Topic::Display, display.clone());
+    assert_eq!(snapshots.get(rpc::Topic::Display), display);
+    assert_eq!(snapshots.take_dirty(), vec![rpc::Topic::Display]);
+    snapshots.publish(rpc::Topic::Wifi, serde_json::json!({}));
+    snapshots.publish(rpc::Topic::Display, display);
+    let mut dirty = snapshots.take_dirty();
+    dirty.sort_by_key(|topic| topic.name());
+    assert_eq!(dirty, vec![rpc::Topic::Display, rpc::Topic::Wifi]);
+}
+
+#[test]
+fn display_update_returns_each_change_once_and_expiry_drops_the_candidate() {
+    use crate::display::DisplayControl;
+    let (display, clock) = display_service();
+
+    let initial = display_update(&display).unwrap().expect("initial");
+    assert!(initial["pending"].is_null());
+    assert!(
+        display_update(&display).unwrap().is_none(),
+        "no change, no event"
+    );
+
+    display.apply("HDMI-A-1", "1280x720@60.00").unwrap();
+    let applied = display_update(&display).unwrap().expect("applied");
+    assert_eq!(applied["pending"]["mode"], "1280x720@60.00");
+
+    clock.advance(Duration::from_secs(14));
+    assert!(display_update(&display).unwrap().is_none());
+    clock.advance(Duration::from_secs(1));
+    let expired = display_update(&display).unwrap().expect("expired");
+    assert!(expired["pending"].is_null());
+    assert!(expired["stored"].is_null());
+    assert_eq!(expired["device"]["mode"]["id"], "1920x1080@60.00");
+    assert!(display_update(&display).unwrap().is_none());
+}
+
+#[test]
+fn display_update_reports_a_failing_backend_as_a_problem() {
+    use crate::display::fakes::{FakeDrm, ManualClock, MemoryStore};
+    let display = crate::display::LiveDisplay::new(
+        crate::display::DisplayConfig::default(),
+        Box::new(FakeDrm(Err("no card".to_string()))),
+        Box::new(MemoryStore::default()),
+        Box::new(ManualClock::new()),
+    );
+    let snapshot = display_update(&display).unwrap().expect("failure snapshot");
+    assert_eq!(
+        snapshot["problem"],
+        "cannot read the display outputs: no card"
+    );
+}
+
+#[test]
+fn the_poll_timeout_is_cut_to_the_pending_deadline() {
+    use crate::display::{Clock, DisplayControl};
+    let (display, clock) = display_service();
+    let now = clock.now();
+    let base = Duration::from_secs(60);
+    assert_eq!(display_timeout(&display, base, now), base);
+    display.apply("HDMI-A-1", "1280x720@60.00").unwrap();
+    assert_eq!(
+        display_timeout(&display, base, now),
+        Duration::from_secs(15)
+    );
+    assert_eq!(
+        display_timeout(&display, base, now + Duration::from_secs(12)),
+        Duration::from_secs(3)
+    );
+    assert_eq!(
+        display_timeout(&display, Duration::from_millis(50), now),
+        Duration::from_millis(50)
+    );
+    assert_eq!(
+        display_timeout(&display, base, now + Duration::from_secs(20)),
+        Duration::ZERO
+    );
+}
+
+#[test]
+fn the_display_event_names_the_change_and_the_state() {
+    let snapshot = serde_json::json!({
+        "pending": {"output": "HDMI-A-1", "mode": "1280x720@60.00", "remainingMs": 1},
+        "stored": null,
+        "problem": null,
+        "outputs": [],
+    });
+    let fields = display_event_fields(crate::display::DisplayChange::Expired, &snapshot);
+    assert_eq!(fields["change"], "expired");
+    assert_eq!(fields["pending"]["mode"], "1280x720@60.00");
+    assert!(fields["stored"].is_null());
+    assert!(
+        fields.get("outputs").is_none(),
+        "the outputs are not logged"
+    );
+}

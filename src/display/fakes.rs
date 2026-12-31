@@ -54,3 +54,74 @@ pub(crate) fn monitor() -> Output {
         ],
     )
 }
+
+/// A clock that moves only when told to.
+#[derive(Clone)]
+pub(crate) struct ManualClock(std::sync::Arc<std::sync::Mutex<std::time::Instant>>);
+
+impl ManualClock {
+    pub(crate) fn new() -> Self {
+        Self(std::sync::Arc::new(std::sync::Mutex::new(
+            std::time::Instant::now(),
+        )))
+    }
+
+    pub(crate) fn advance(&self, by: std::time::Duration) {
+        *self.0.lock().unwrap() += by;
+    }
+}
+
+impl super::Clock for ManualClock {
+    fn now(&self) -> std::time::Instant {
+        *self.0.lock().unwrap()
+    }
+}
+
+/// An in-memory store that counts saves and can be made to fail.
+#[derive(Clone, Default)]
+pub(crate) struct MemoryStore {
+    row: std::sync::Arc<std::sync::Mutex<Option<super::StoredDisplay>>>,
+    saves: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    fail: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl MemoryStore {
+    pub(crate) fn with(row: super::StoredDisplay) -> Self {
+        let store = Self::default();
+        *store.row.lock().unwrap() = Some(row);
+        store
+    }
+
+    pub(crate) fn saves(&self) -> usize {
+        self.saves.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub(crate) fn fail_saves(&self) {
+        self.fail.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl super::DisplayStore for MemoryStore {
+    fn load(&self) -> Result<Option<super::StoredDisplay>, String> {
+        Ok(self.row.lock().unwrap().clone())
+    }
+
+    fn save(&self, stored: &super::StoredDisplay) -> Result<(), String> {
+        if self.fail.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err("disk full".to_string());
+        }
+        self.saves.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        *self.row.lock().unwrap() = Some(stored.clone());
+        Ok(())
+    }
+}
+
+/// A service over `outputs` with an empty in-memory store and a manual clock.
+pub(crate) fn live(config: super::DisplayConfig, source: FakeDrm) -> super::LiveDisplay {
+    super::LiveDisplay::new(
+        config,
+        Box::new(source),
+        Box::new(MemoryStore::default()),
+        Box::new(ManualClock::new()),
+    )
+}

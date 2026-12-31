@@ -2,6 +2,7 @@
 //! stored selection go in, one answer comes out.
 
 use super::{Accept, DisplayConfig, Mode, ModeId, Output, Preference, Size};
+use crate::error::Refusal;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
@@ -181,6 +182,30 @@ pub(super) fn device<'a>(
         valid,
         cap_ignored,
         mode,
+    })
+}
+
+/// Checks that `output` is a connected output and `mode` a canonical id of one
+/// of its valid modes (within the cap, or all modes when the cap was ignored).
+pub(super) fn validate_selection(
+    outputs: &[Output],
+    config: &DisplayConfig,
+    output: &str,
+    mode: &str,
+) -> Result<(), Refusal> {
+    let found = outputs
+        .iter()
+        .find(|candidate| candidate.name == output)
+        .ok_or_else(|| Refusal(format!("unknown display output {output:?}")))?;
+    if live_index(found).is_none() {
+        return Err(Refusal(format!("display output {output} is not connected")));
+    }
+    let id = ModeId::parse(mode)?;
+    let (valid, _) = valid_modes(found, config.max_mode);
+    find(&valid, id).map(|_| ()).ok_or_else(|| {
+        Refusal(format!(
+            "mode {id} is not available on {output} (within the configured cap)"
+        ))
     })
 }
 

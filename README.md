@@ -55,7 +55,8 @@ needs read access to `/dev/dri/card*`), applies the declarative cap and answers
 the DRM master (the frontend or an emulator) does. Both requests are read-only
 and open to every profile, including Guest, to the processes the session
 starts, and to root, the daemon user and the session user; any other uid is
-refused.
+refused. `display-apply`, `display-confirm` and `display-revert` change the
+device selection and are admin only (see Changing the selection).
 
 `spec.display` of the `ProfileConfig` is optional:
 
@@ -123,8 +124,7 @@ is empty. The result:
 `index` is the 0-based position among the connected connectors of the card (the
 SDL display index and RetroArch `video_monitor_index`), `null` for a
 disconnected output; `preferred` is `null` when the monitor flags none. `cap`,
-`defaultMode`, `stored` and `pending` are `null` when absent (`stored` and
-`pending` stay `null` until the device selection is persisted). `device` is
+`defaultMode`, `stored` and `pending` are `null` when absent. `device` is
 `null` when no output is connected or the output has no usable mode, and
 `problem` then says why. A failure to read the card is a refused response.
 
@@ -144,6 +144,49 @@ any, an empty list is refused). `accept` narrows the candidates of exact and
 `reason` is `exact`, `max`, `default` or `fallback`. A malformed `prefer`,
 `accept` or a missing connected output is a refused response (exit code 2 of
 `nitropiectl`).
+
+**Changing the selection.** The confirmed selection is one row of `device.db`
+(`display_config`: output, mode, `updatedBy`, `updatedAt`). A change is a
+transaction with three requests, each answered with the new `display-status`
+result:
+
+- `display-apply` (`nitropiectl display apply --output <name> --mode <id>`;
+  payload `output` and `mode`) validates the choice against the live snapshot:
+  the output must exist and be connected, and the mode must be a canonical id
+  among the valid modes of that output (within the cap, or any mode when the
+  cap was ignored for it). It stores nothing. It starts a pending change:
+  `pending` is `{ "output", "mode", "remainingMs" }` and `display-status` and
+  `display-resolve` report the candidate as effective, so the frontend or an
+  emulator can try it. `remainingMs` counts down the 10 s confirmation window
+  and stays `0` for the 5 s the daemon holds the candidate after it. Only one
+  change can be pending; a second apply is refused.
+- `display-confirm` (`nitropiectl display confirm`) stores the pending
+  candidate as the device selection, recording the actor in `updatedBy`, and
+  clears `pending`. It is refused when nothing is pending, including after the
+  15 s total have passed.
+- `display-revert` (`nitropiectl display revert`) drops the pending candidate
+  and leaves the stored row untouched. It is refused when nothing is pending.
+
+A pending change that is not confirmed is dropped 15 s after `display-apply`
+(10 s client window plus 5 s grace) without touching the stored row. A pending
+change lives only in memory: after a daemon restart the last confirmed
+selection is effective and nothing is pending.
+
+All three requests need an admin. Root and operators outside the session
+cgroup are allowed and are recorded as `operator`. A peer inside the session
+cgroup must be the live session child (the session user, the live pid and a
+matching identity) acting as a permanent profile with the admin role; its
+profile id is recorded in `updatedBy`. Guest, the chooser, onboarding and
+non-admin profiles are refused.
+
+**`display` topic.** `subscribe` accepts the topic `display` next to
+`bluetooth` and `wifi`. A subscriber to `display` alone needs only the uid gate
+of the read requests. The first event carries the current `display-status`
+result and every apply, confirm, revert and expiry publishes a new one, so a
+pending change that expires without a request still reaches the subscriber.
+The daemon also logs a `display-changed` event with the `change`
+(`applied`, `confirmed`, `reverted`, `expired`), `pending`, `stored` and
+`problem`.
 
 ## Requirements
 

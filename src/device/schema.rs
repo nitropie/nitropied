@@ -80,6 +80,14 @@ CREATE TABLE pending_profile_cleanups (
     profile_id TEXT NOT NULL,
     created_at TEXT NOT NULL
 );
+
+CREATE TABLE display_config (
+    id         INTEGER PRIMARY KEY CHECK (id = 1),
+    output     TEXT NOT NULL,
+    mode       TEXT NOT NULL,
+    updated_by TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
 "#;
 
 /// Upgrades a device database to the current schema one step at a time, after
@@ -174,6 +182,14 @@ const V5_PENDING_PROFILE_CLEANUPS_SQL: &str = "CREATE TABLE pending_profile_clea
                  created_at TEXT NOT NULL
              );";
 
+const V6_DISPLAY_CONFIG_SQL: &str = "CREATE TABLE display_config (
+                 id         INTEGER PRIMARY KEY CHECK (id = 1),
+                 output     TEXT NOT NULL,
+                 mode       TEXT NOT NULL,
+                 updated_by TEXT NOT NULL,
+                 updated_at TEXT NOT NULL
+             );";
+
 /// The device database's upgrade path. Device databases were always created at
 /// version 1 or later, so version 1 is the oldest step source; fresh databases
 /// are created at the current version from `SCHEMA_SQL` without these steps.
@@ -198,6 +214,11 @@ const MIGRATIONS: Plan = Plan {
         },
         Step {
             sql: V5_PENDING_PROFILE_CLEANUPS_SQL,
+            hook: None,
+            foreign_keys: ForeignKeys::Enforced,
+        },
+        Step {
+            sql: V6_DISPLAY_CONFIG_SQL,
             hook: None,
             foreign_keys: ForeignKeys::Enforced,
         },

@@ -242,6 +242,47 @@ fn authorize_hardware_with_cgroup(
     Ok(())
 }
 
+/// The permanent profile behind a request from inside the session cgroup: the
+/// peer is the live session child, its identity checks out, and the source is
+/// not Guest, the chooser or onboarding. `action` completes "may not ..." and
+/// `subject` names the source in the unknown-profile refusal.
+fn session_profile(
+    cred: &PeerCred,
+    trust: &SessionTrust,
+    live: &LiveAuthority,
+    request: &RpcRequest,
+    device_db: &Path,
+    (action, subject): (&str, &str),
+) -> Result<crate::device::UserRow, Refusal> {
+    if cred.uid != trust.session_uid {
+        return Err(Refusal("rpc peer uid is not the session user".to_string()));
+    }
+    if live.pid.is_none() {
+        return Err(Refusal("no live session child is running".to_string()));
+    }
+    if live.pid != Some(cred.pid) {
+        return Err(Refusal(
+            "rpc peer pid is not the live session child".to_string(),
+        ));
+    }
+    let source = request.source_profile_id.as_deref().unwrap_or("");
+    check_live_identity(live, source, request.session_nonce.as_deref().unwrap_or(""))?;
+    if source == crate::domain::GUEST_PROFILE_ID {
+        return Err(Refusal(format!("the Guest profile may not {action}")));
+    }
+    if source == crate::protocol::CHOOSER_SOURCE {
+        return Err(Refusal(format!("the chooser may not {action}")));
+    }
+    if source == crate::protocol::ONBOARDING_SOURCE {
+        return Err(Refusal(format!("onboarding may not {action}")));
+    }
+    let device = crate::device::Device::open(device_db)?;
+    let user = device
+        .user_by_id(source)?
+        .ok_or_else(|| Refusal(format!("the {subject} source is not a permanent profile")))?;
+    Ok(user)
+}
+
 pub(super) fn authorize_device_settings_with_cgroup(
     cred: &PeerCred,
     trust: &SessionTrust,
@@ -261,38 +302,14 @@ pub(super) fn authorize_device_settings_with_cgroup(
     if !peer_inside_service {
         return device_settings_scope(request).map(str::to_string);
     }
-    if cred.uid != trust.session_uid {
-        return Err(Refusal("rpc peer uid is not the session user".to_string()));
-    }
-    if live.pid.is_none() {
-        return Err(Refusal("no live session child is running".to_string()));
-    }
-    if live.pid != Some(cred.pid) {
-        return Err(Refusal(
-            "rpc peer pid is not the live session child".to_string(),
-        ));
-    }
-    let source = request.source_profile_id.as_deref().unwrap_or("");
-    check_live_identity(live, source, request.session_nonce.as_deref().unwrap_or(""))?;
-    if source == crate::domain::GUEST_PROFILE_ID {
-        return Err(Refusal(
-            "the Guest profile may not read device settings".to_string(),
-        ));
-    }
-    if source == crate::protocol::CHOOSER_SOURCE {
-        return Err(Refusal(
-            "the chooser may not read device settings".to_string(),
-        ));
-    }
-    if source == crate::protocol::ONBOARDING_SOURCE {
-        return Err(Refusal(
-            "onboarding may not read device settings".to_string(),
-        ));
-    }
-    let device = crate::device::Device::open(device_db)?;
-    let user = device.user_by_id(source)?.ok_or_else(|| {
-        Refusal("the device-settings source is not a permanent profile".to_string())
-    })?;
+    let user = session_profile(
+        cred,
+        trust,
+        live,
+        request,
+        device_db,
+        ("read device settings", "device-settings"),
+    )?;
     let scope = device_settings_scope(request)?;
     if scope != crate::domain::SCOPE_GLOBAL_UNPRIVILEGED && !user.is_admin() {
         return Err(Refusal(
@@ -300,6 +317,54 @@ pub(super) fn authorize_device_settings_with_cgroup(
         ));
     }
     Ok(scope.to_string())
+}
+
+/// The mutating display operations are admin-only. Root and operators outside
+/// the session cgroup are the `operator`; the live session child must be a
+/// permanent admin profile, whose id is the actor.
+pub fn authorize_display_admin(
+    cred: &PeerCred,
+    trust: &SessionTrust,
+    live: &LiveAuthority,
+    request: &RpcRequest,
+    device_db: &Path,
+) -> Result<String, Refusal> {
+    authorize_display_admin_with_cgroup(
+        cred,
+        trust,
+        live,
+        request,
+        device_db,
+        peer_in_service_cgroup(cred.pid, trust.session_cgroup.as_deref()),
+    )
+}
+
+pub(super) fn authorize_display_admin_with_cgroup(
+    cred: &PeerCred,
+    trust: &SessionTrust,
+    live: &LiveAuthority,
+    request: &RpcRequest,
+    device_db: &Path,
+    peer_inside_service: bool,
+) -> Result<String, Refusal> {
+    authorize_display(cred, trust)?;
+    if cred.uid == 0 || !peer_inside_service {
+        return Ok(crate::device::ACTOR_OPERATOR.to_string());
+    }
+    let user = session_profile(
+        cred,
+        trust,
+        live,
+        request,
+        device_db,
+        ("change the display", "display"),
+    )?;
+    if !user.is_admin() {
+        return Err(Refusal(
+            "only an admin profile may change the display".to_string(),
+        ));
+    }
+    Ok(user.id)
 }
 
 /// The live child may read the unprivileged scope for any permanent profile;
@@ -330,7 +395,11 @@ pub fn authorize_subscribe(
     device_db: &Path,
 ) -> Result<Vec<Topic>, Refusal> {
     let topics = requested_topics(request)?;
-    authorize_hardware(cred, trust, live, request, device_db)?;
+    if topics.iter().all(|topic| *topic == Topic::Display) {
+        authorize_display(cred, trust)?;
+    } else {
+        authorize_hardware(cred, trust, live, request, device_db)?;
+    }
     Ok(topics)
 }
 

@@ -122,6 +122,10 @@ impl Supervisor {
             Box::new(crate::display::LiveDisplay::new(
                 base.display.clone(),
                 Box::new(crate::display::KernelDrm::default()),
+                Box::new(crate::device::DeviceDisplayStore::new(
+                    ctx.derived.device_db_path(),
+                )),
+                Box::new(crate::display::SystemClock),
             ));
         let mut supervisor = Supervisor {
             opts,

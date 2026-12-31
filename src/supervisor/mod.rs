@@ -6,7 +6,9 @@ use crate::{cgroup, config, domain, layout, lock, paths, protocol, rpc, runner, 
 use self::child::{decide_exit, ExitDecision};
 use self::cleanup::CleanupDelivery;
 use self::lifecycle::SessionLifecycle;
-use self::live::{live_authority_for, service_hardware_wake, HardwareState};
+use self::live::{
+    display_timeout, display_update, live_authority_for, service_hardware_wake, HardwareState,
+};
 use self::options::{dispatch, print_refusal, Options, REFUSAL_EXIT};
 use self::replay::ReplayHistory;
 use self::startup::{phase_is_recoverable, Context};
@@ -494,10 +496,11 @@ impl Supervisor {
     }
 
     fn daemon_timeout(&self, now: Instant) -> Duration {
-        match self.session_runner.as_ref() {
+        let timeout = match self.session_runner.as_ref() {
             Some(server) => server.poll_timeout(self, now, POLL_INTERVAL),
             None => runner::RunnerServer::host_timeout(self, now, POLL_INTERVAL),
-        }
+        };
+        display_timeout(self.display.as_ref(), timeout, now)
     }
 
     fn daemon_step(&mut self, now: Instant) -> Result<DaemonStep, Refusal> {
@@ -531,6 +534,9 @@ impl Supervisor {
                 server.service(&fds, &slots, now, self);
                 self.session_runner = Some(server);
             }
+        }
+        if let Some(snapshot) = display_update(self.display.as_ref())? {
+            self.hardware.publish(rpc::Topic::Display, snapshot)?;
         }
         if fds[hardware_slot].revents & libc::POLLIN != 0 {
             match self.rpc.as_mut() {

@@ -1149,3 +1149,65 @@ fn daemon_and_runner_recover_an_interrupted_factory_wipe_to_onboarding() {
     drop(supervisor);
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[cfg(target_os = "linux")]
+fn next_display_event(fd: i32) -> serde_json::Value {
+    loop {
+        let frame = receive_frame(fd);
+        if frame["topic"] == "display" {
+            return frame["snapshot"].clone();
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn daemon_loop_publishes_display_changes_and_the_expiry_to_subscribers() {
+    use crate::display::fakes::{monitor, FakeDrm, ManualClock, MemoryStore};
+    let (mut supervisor, root) = temp_daemon("daemon-display-events");
+    let clock = ManualClock::new();
+    supervisor.display = Box::new(crate::display::LiveDisplay::new(
+        crate::display::DisplayConfig::default(),
+        Box::new(FakeDrm(Ok(vec![monitor()]))),
+        Box::new(MemoryStore::default()),
+        Box::new(clock.clone()),
+    ));
+    pump_daemon(&mut supervisor, 2);
+    let path = supervisor.rpc.as_ref().expect("rpc").path().to_path_buf();
+    let fd = sys::connect_unix(&path).expect("connect client");
+    let mut request = rpc::RpcRequest::new(
+        "0123456789abcdef0123456789abcdef".to_string(),
+        "subscribe",
+        Some(crate::protocol::CHOOSER_SOURCE.to_string()),
+        Some(NONCE.to_string()),
+        rpc::RpcPayload::default(),
+    );
+    request.payload.topics = Some(vec!["display".to_string()]);
+    send_frame(fd, &serde_json::to_value(&request).expect("request json"));
+    pump_daemon(&mut supervisor, 8);
+    let reply = receive_frame(fd);
+    assert_eq!(reply["status"], "ok", "{reply}");
+    let initial = &reply["result"]["snapshots"]["display"];
+    assert!(initial["pending"].is_null());
+    assert_eq!(initial["device"]["mode"]["id"], "1920x1080@60.00");
+
+    supervisor
+        .display
+        .apply("HDMI-A-1", "1280x720@60.00")
+        .expect("apply");
+    pump_daemon(&mut supervisor, 8);
+    let applied = next_display_event(fd);
+    assert_eq!(applied["pending"]["mode"], "1280x720@60.00");
+
+    assert!(supervisor.daemon_timeout(Instant::now()) <= Duration::from_secs(15));
+    clock.advance(Duration::from_secs(15));
+    pump_daemon(&mut supervisor, 8);
+    let expired = next_display_event(fd);
+    assert!(expired["pending"].is_null());
+    assert!(expired["stored"].is_null());
+
+    sys::close(fd);
+    supervisor.shutdown_daemon().expect("shutdown");
+    drop(supervisor);
+    let _ = std::fs::remove_dir_all(&root);
+}

@@ -12,6 +12,7 @@
 mod config;
 mod control;
 mod enumerate;
+mod live;
 mod resolve;
 
 use crate::error::Refusal;
@@ -20,9 +21,10 @@ use std::fmt;
 
 pub use config::{DisplayConfig, DisplaySpec};
 pub use control::{
-    DisplayControl, DisplayStatus, LiveDisplay, NoDisplay, PendingTransaction, StoredDisplay,
+    DisplayChange, DisplayControl, DisplayStatus, NoDisplay, PendingTransaction, StoredDisplay,
 };
 pub use enumerate::{DrmSource, KernelDrm};
+pub use live::{Clock, DisplayStore, LiveDisplay, SystemClock, CONFIRM_WINDOW, GRACE};
 pub use resolve::{Answer, OutputRef, Reason, ResolveError, Selection};
 
 #[cfg(test)]

@@ -1,6 +1,6 @@
 use super::auth::{
-    authorize, authorize_device_settings, authorize_display, authorize_hardware,
-    check_live_identity, LiveAuthority, PeerCred, SessionTrust,
+    authorize, authorize_device_settings, authorize_display, authorize_display_admin,
+    authorize_hardware, check_live_identity, LiveAuthority, PeerCred, SessionTrust,
 };
 use super::wire::{
     BluetoothAction, DeviceRevision, DeviceSetting, DeviceSettingsAction, DeviceSettingsHeadResult,
@@ -182,9 +182,16 @@ pub fn dispatch(
         };
     }
     if let Op::Display(action) = op {
+        let authorized = if action.mutates() {
+            authorize_display_admin(cred, trust, live, request, context.device_db)
+        } else {
+            authorize_display(cred, trust).map(|()| String::new())
+        };
         return Ok(Dispatched::Reply {
-            response: match authorize_display(cred, trust) {
-                Ok(()) => display::response(request, action, context.display),
+            response: match authorized {
+                Ok(actor) => {
+                    display::response(request, action, context.display, &actor, context.now)
+                }
                 Err(err) => RpcResponse::refused(&request.request_id, err.0),
             },
             refresh: false,

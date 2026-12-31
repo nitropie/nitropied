@@ -15,8 +15,9 @@ mod server;
 mod wire;
 
 pub use auth::{
-    authorize_display, authorize_subscribe, cgroup_is_inside, cgroup_text_is_inside,
-    check_live_identity, read_own_cgroup, requested_topics, LiveAuthority, PeerCred, SessionTrust,
+    authorize_display, authorize_display_admin, authorize_subscribe, cgroup_is_inside,
+    cgroup_text_is_inside, check_live_identity, read_own_cgroup, requested_topics, LiveAuthority,
+    PeerCred, SessionTrust,
 };
 pub use client::call;
 pub(crate) use dispatch::RequestReplay;
@@ -27,7 +28,8 @@ pub use dispatch::{
 pub(crate) use frame::{FrameRead, FrameReader};
 pub use server::{RpcServer, Slots};
 pub use wire::{
-    encode_frame, frame_length, unavailable_bluetooth_snapshot, unavailable_wifi_snapshot,
+    encode_frame, frame_length, unavailable_bluetooth_snapshot, unavailable_display_snapshot,
+    unavailable_wifi_snapshot,
 };
 pub(crate) use wire::{read_exact_deadline, write_all_deadline};
 pub use wire::{

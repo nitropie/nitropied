@@ -1,8 +1,8 @@
 //! `nitropiectl display ...`: parsing, request building and rendering of the
-//! read-only display commands.
+//! display commands.
 
 use super::{effective_format, exit_code, new_request, print_rows, yes_no, Command, Format};
-use crate::display::{DisplayStatus, Preference, Size};
+use crate::display::{DisplayStatus, ModeId, Preference, Size};
 use crate::error::Refusal;
 use crate::rpc::{self, RpcPayload, RpcResponse};
 use std::path::Path;
@@ -14,46 +14,95 @@ pub(super) enum DisplayAction {
         prefer: String,
         accept: Option<Vec<Size>>,
     },
+    Apply {
+        output: String,
+        mode: String,
+    },
+    Confirm,
+    Revert,
 }
 
-/// The raw values of `--prefer` and `--accept`, validated by `parse_command`.
+/// The raw option values, validated by `parse_command`.
 #[derive(Debug, Default)]
 pub(super) struct DisplayOptions {
     pub prefer: Option<String>,
     pub accept: Option<String>,
+    pub output: Option<String>,
+    pub mode: Option<String>,
 }
 
 impl DisplayOptions {
     pub(super) fn any(&self) -> bool {
-        self.prefer.is_some() || self.accept.is_some()
+        self.flags().iter().any(|(_, value)| value.is_some())
+    }
+
+    fn flags(&self) -> [(&'static str, &Option<String>); 4] {
+        [
+            ("--prefer", &self.prefer),
+            ("--accept", &self.accept),
+            ("--output", &self.output),
+            ("--mode", &self.mode),
+        ]
+    }
+
+    /// Refuses every option that `sub` does not take.
+    fn only(&self, sub: &str, allowed: &[&str]) -> Result<(), Refusal> {
+        match self
+            .flags()
+            .into_iter()
+            .find(|(flag, value)| value.is_some() && !allowed.contains(flag))
+        {
+            Some((flag, _)) => Err(Refusal(format!("{flag} is not valid for 'display {sub}'"))),
+            None => Ok(()),
+        }
     }
 }
+
+pub(super) const MISPLACED_OPTIONS: &str =
+    "--prefer and --accept are only valid for 'display resolve'; --output and --mode only for 'display apply'";
 
 /// `None` when the words after `display` are not a display command at all.
 pub(super) fn parse_command(
     rest: &[String],
     options: &DisplayOptions,
 ) -> Option<Result<Command, Refusal>> {
+    let simple = |sub: &str, action: DisplayAction| {
+        options.only(sub, &[]).map(|()| Command::Display(action))
+    };
     match rest {
-        [status] if status == "status" => Some(if options.any() {
-            Err(Refusal(
-                "--prefer and --accept are only valid for 'display resolve'".to_string(),
-            ))
-        } else {
-            Ok(Command::Display(DisplayAction::Status))
-        }),
-        [resolve] if resolve == "resolve" => Some(parse_resolve(options).map(Command::Display)),
+        [sub] if sub == "status" => Some(simple("status", DisplayAction::Status)),
+        [sub] if sub == "confirm" => Some(simple("confirm", DisplayAction::Confirm)),
+        [sub] if sub == "revert" => Some(simple("revert", DisplayAction::Revert)),
+        [sub] if sub == "resolve" => Some(parse_resolve(options).map(Command::Display)),
+        [sub] if sub == "apply" => Some(parse_apply(options).map(Command::Display)),
         [] => Some(Err(Refusal(
-            "display requires a subcommand: status or resolve".to_string(),
+            "display requires a subcommand: status, resolve, apply, confirm or revert".to_string(),
         ))),
         [_] => Some(Err(Refusal(
-            "unknown display command; expected status or resolve".to_string(),
+            "unknown display command; expected status, resolve, apply, confirm or revert"
+                .to_string(),
         ))),
         _ => None,
     }
 }
 
+fn parse_apply(options: &DisplayOptions) -> Result<DisplayAction, Refusal> {
+    options.only("apply", &["--output", "--mode"])?;
+    let output = options
+        .output
+        .clone()
+        .filter(|output| !output.is_empty())
+        .ok_or_else(|| Refusal("display apply requires --output <name>".to_string()))?;
+    let mode = options
+        .mode
+        .clone()
+        .ok_or_else(|| Refusal("display apply requires --mode <WxH@R[i]>".to_string()))?;
+    ModeId::parse(&mode).map_err(|err| Refusal(format!("--mode: {}", err.0)))?;
+    Ok(DisplayAction::Apply { output, mode })
+}
+
 fn parse_resolve(options: &DisplayOptions) -> Result<DisplayAction, Refusal> {
+    options.only("resolve", &["--prefer", "--accept"])?;
     let prefer = options.prefer.clone().ok_or_else(|| {
         Refusal("display resolve requires --prefer <default|WxH@R[i]|max:WxH>".to_string())
     })?;
@@ -79,6 +128,16 @@ pub(super) fn execute(
 ) -> Result<i32, Refusal> {
     let (name, payload) = match action {
         DisplayAction::Status => ("display-status", RpcPayload::default()),
+        DisplayAction::Confirm => ("display-confirm", RpcPayload::default()),
+        DisplayAction::Revert => ("display-revert", RpcPayload::default()),
+        DisplayAction::Apply { output, mode } => (
+            "display-apply",
+            RpcPayload {
+                output: Some(output.clone()),
+                mode: Some(mode.clone()),
+                ..RpcPayload::default()
+            },
+        ),
         DisplayAction::Resolve { prefer, accept } => (
             "display-resolve",
             RpcPayload {
@@ -109,7 +168,10 @@ fn render(
         return Ok(0);
     }
     match action {
-        DisplayAction::Status => {
+        DisplayAction::Status
+        | DisplayAction::Apply { .. }
+        | DisplayAction::Confirm
+        | DisplayAction::Revert => {
             let status: DisplayStatus = serde_json::from_value(result)
                 .map_err(|err| Refusal(format!("cannot read the display status: {err}")))?;
             print_status(&status);
@@ -260,6 +322,36 @@ mod tests {
     }
 
     #[test]
+    fn apply_confirm_and_revert_parse() {
+        match cli(&[
+            "display",
+            "apply",
+            "--output",
+            "HDMI-A-1",
+            "--mode",
+            "1920x1080@59.94",
+        ])
+        .command
+        {
+            Command::Display(DisplayAction::Apply { output, mode }) => {
+                assert_eq!(
+                    (output.as_str(), mode.as_str()),
+                    ("HDMI-A-1", "1920x1080@59.94")
+                );
+            }
+            other => panic!("unexpected command {other:?}"),
+        }
+        assert!(matches!(
+            cli(&["display", "confirm"]).command,
+            Command::Display(DisplayAction::Confirm)
+        ));
+        assert!(matches!(
+            cli(&["display", "revert", "--json"]).command,
+            Command::Display(DisplayAction::Revert)
+        ));
+    }
+
+    #[test]
     fn invalid_display_commands_are_usage_errors_naming_the_problem() {
         let cases: &[(&[&str], &str)] = &[
             (&["display"], "requires a subcommand"),
@@ -286,10 +378,67 @@ mod tests {
             ),
             (
                 &["display", "status", "--accept", "any"],
-                "only valid for 'display resolve'",
+                "--accept is not valid for 'display status'",
             ),
             (
-                &["profile", "list", "--prefer", "default"],
+                &["display", "confirm", "--output", "HDMI-A-1"],
+                "--output is not valid for 'display confirm'",
+            ),
+            (
+                &["display", "revert", "--mode", "1280x720@60.00"],
+                "--mode is not valid for 'display revert'",
+            ),
+            (
+                &[
+                    "display",
+                    "resolve",
+                    "--prefer",
+                    "default",
+                    "--mode",
+                    "1280x720@60.00",
+                ],
+                "--mode is not valid for 'display resolve'",
+            ),
+            (
+                &[
+                    "display",
+                    "apply",
+                    "--output",
+                    "HDMI-A-1",
+                    "--mode",
+                    "1280x720@60.00",
+                    "--prefer",
+                    "default",
+                ],
+                "--prefer is not valid for 'display apply'",
+            ),
+            (
+                &["display", "apply", "--mode", "1280x720@60.00"],
+                "requires --output",
+            ),
+            (
+                &["display", "apply", "--output", "HDMI-A-1"],
+                "requires --mode",
+            ),
+            (
+                &[
+                    "display",
+                    "apply",
+                    "--output",
+                    "",
+                    "--mode",
+                    "1280x720@60.00",
+                ],
+                "requires --output",
+            ),
+            (
+                &[
+                    "display", "apply", "--output", "HDMI-A-1", "--mode", "1280x720",
+                ],
+                "--mode: ",
+            ),
+            (
+                &["profile", "list", "--output", "HDMI-A-1"],
                 "only valid for 'display resolve'",
             ),
         ];

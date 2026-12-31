@@ -2,7 +2,10 @@
 //! socket to `rpc::dispatch` backed by a fake DRM source.
 
 use nitropied::bluetooth::{BluetoothCommand, BluetoothControl, BluetoothSnapshot};
-use nitropied::display::{DisplayConfig, DrmSource, LiveDisplay, Mode, Output, Size};
+use nitropied::display::{
+    DisplayConfig, DisplayStore, DrmSource, LiveDisplay, Mode, Output, Size, StoredDisplay,
+    SystemClock,
+};
 use nitropied::rpc::{
     self, Dispatched, Handled, LiveAuthority, LiveContext, RequestHistory, RpcResponse, RpcServer,
 };
@@ -15,6 +18,8 @@ use std::time::{Duration, Instant};
 
 #[derive(Debug, PartialEq, Eq)]
 struct Recorded {
+    output: Option<String>,
+    mode: Option<String>,
     action: String,
     prefer: Option<String>,
     accept: Option<Vec<(u32, u32)>>,
@@ -60,6 +65,18 @@ fn monitor() -> Output {
     }
 }
 
+struct NoStore;
+
+impl DisplayStore for NoStore {
+    fn load(&self) -> Result<Option<StoredDisplay>, String> {
+        Ok(None)
+    }
+
+    fn save(&self, _stored: &StoredDisplay) -> Result<(), String> {
+        Ok(())
+    }
+}
+
 struct Daemon {
     root: PathBuf,
     server: RpcServer,
@@ -73,7 +90,12 @@ impl Daemon {
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).expect("scratch root");
         let server = RpcServer::bind(&root, (sys::geteuid(), sys::getegid())).expect("bind");
-        let display = LiveDisplay::new(DisplayConfig::default(), Box::new(Fixture(outputs)));
+        let display = LiveDisplay::new(
+            DisplayConfig::default(),
+            Box::new(Fixture(outputs)),
+            Box::new(NoStore),
+            Box::new(SystemClock),
+        );
         Self {
             root,
             server,
@@ -110,6 +132,8 @@ impl Daemon {
                 requests.push(Recorded {
                     action: request.action.clone(),
                     prefer: request.payload.prefer.clone(),
+                    output: request.payload.output.clone(),
+                    mode: request.payload.mode.clone(),
                     accept: request.payload.accept.as_ref().map(|sizes| {
                         sizes
                             .iter()
@@ -239,6 +263,8 @@ fn resolve_sends_the_preference_and_prints_the_answer() {
         vec![Recorded {
             action: "display-resolve".to_string(),
             prefer: Some("max:1280x720".to_string()),
+            output: None,
+            mode: None,
             accept: None,
         }]
     );
@@ -290,6 +316,27 @@ fn malformed_display_commands_exit_two_without_using_the_socket() {
         &["display", "status", "extra"],
         &["display", "status", "--prefer", "default"],
         &["display", "status", "--accept", "any"],
+        &["display", "confirm", "--output", "HDMI-A-1"],
+        &["display", "revert", "--mode", "1280x720@60.00"],
+        &["display", "apply"],
+        &["display", "apply", "--output", "HDMI-A-1"],
+        &["display", "apply", "--mode", "1280x720@60.00"],
+        &[
+            "display", "apply", "--output", "HDMI-A-1", "--mode", "1280x720",
+        ],
+        &[
+            "display",
+            "apply",
+            "--output",
+            "HDMI-A-1",
+            "--mode",
+            "1280x720@60.00",
+            "--prefer",
+            "default",
+        ],
+        &[
+            "display", "resolve", "--prefer", "default", "--output", "HDMI-A-1",
+        ],
         &["display", "resolve"],
         &["display", "resolve", "--accept", "any"],
         &["display", "resolve", "--prefer", "fast"],
@@ -387,5 +434,58 @@ fn display_without_a_daemon_exits_one() {
         stderr(&output).contains("cannot connect to nitropied"),
         "{}",
         stderr(&output)
+    );
+}
+
+fn apply_args(mode: &str) -> Vec<&str> {
+    vec![
+        "display", "apply", "--output", "HDMI-A-1", "--mode", mode, "--json",
+    ]
+}
+
+#[test]
+fn apply_confirm_and_revert_send_their_requests_and_show_the_verdict() {
+    let mut daemon = Daemon::new("transaction", Ok(vec![monitor()]));
+    let applied = daemon.run(&apply_args("1280x720@60.00"));
+    let sent = &daemon.requests[0];
+    assert_eq!(sent.action, "display-apply");
+    assert_eq!(sent.output.as_deref(), Some("HDMI-A-1"));
+    assert_eq!(sent.mode.as_deref(), Some("1280x720@60.00"));
+    if sys::geteuid() != 0 {
+        assert_eq!(applied.status.code(), Some(2));
+        assert!(
+            stderr(&applied).contains("no live session child is running"),
+            "{}",
+            stderr(&applied)
+        );
+        for action in ["confirm", "revert"] {
+            let refused = daemon.run(&["display", action]);
+            assert_eq!(refused.status.code(), Some(2), "{action}");
+        }
+        assert!(daemon
+            .requests
+            .iter()
+            .any(|request| request.action == "display-confirm"));
+        assert!(daemon
+            .requests
+            .iter()
+            .any(|request| request.action == "display-revert"));
+        return;
+    }
+    let pending = json(&applied);
+    assert_eq!(pending["pending"]["mode"], "1280x720@60.00");
+    let table = daemon.run(&["display", "confirm", "-F", "table"]);
+    assert!(table.status.success(), "{}", stderr(&table));
+    assert!(
+        stdout(&table).contains("1280x720@60.00"),
+        "{}",
+        stdout(&table)
+    );
+    let nothing = daemon.run(&["display", "revert"]);
+    assert_eq!(nothing.status.code(), Some(2));
+    assert!(
+        stderr(&nothing).contains("no display change is awaiting confirmation"),
+        "{}",
+        stderr(&nothing)
     );
 }

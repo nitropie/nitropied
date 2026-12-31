@@ -2,6 +2,7 @@ use super::cleanups::{
     DELETE_PENDING_CLEANUPS_FOR_PROFILE_SQL, DELETE_PENDING_CLEANUP_BY_ID_SQL,
     INSERT_PENDING_CLEANUP_SQL, PENDING_CLEANUPS_SQL,
 };
+use super::display::{DISPLAY_CONFIG_SQL, UPSERT_DISPLAY_CONFIG_SQL};
 use super::reset::{DELETE_DEVICE_STATE_SQL, DEVICE_STATE_VALUE_SQL, LOCKING_MODE_EXCLUSIVE_SQL};
 use super::schema::{
     INSERT_DEVICE_STATE_SQL, INTEGRITY_CHECK_SQL, JOURNAL_DELETE_SQL, JOURNAL_WAL_SQL,
@@ -37,14 +38,17 @@ struct SqlConst {
     reason: &'static str,
 }
 
-const NON_SQL_CONSTS: [(&str, &str); 2] = [
+const NON_SQL_CONSTS: [(&str, &str); 3] = [
     ("PENDING_WIPE_KEY", "the pending-wipe marker key, not SQL"),
     ("ACTOR_SYSTEM", "the audit actor name, not SQL"),
+    ("ACTOR_OPERATOR", "the audit actor name, not SQL"),
 ];
 
 const INVENTORY: &[SqlConst] = &[
     SqlConst { name: "TABLE_EXISTS_SQL", file: "mod.rs", class: SqlClass::Prepared, sql: TABLE_EXISTS_SQL, reason: "" },
     SqlConst { name: "SCOPE_HEAD_COUNT_SQL", file: "mod.rs", class: SqlClass::Prepared, sql: SCOPE_HEAD_COUNT_SQL, reason: "" },
+    SqlConst { name: "DISPLAY_CONFIG_SQL", file: "display.rs", class: SqlClass::Prepared, sql: DISPLAY_CONFIG_SQL, reason: "" },
+    SqlConst { name: "UPSERT_DISPLAY_CONFIG_SQL", file: "display.rs", class: SqlClass::Prepared, sql: UPSERT_DISPLAY_CONFIG_SQL, reason: "" },
     SqlConst { name: "DEVICE_STATE_VALUE_SQL", file: "reset.rs", class: SqlClass::Prepared, sql: DEVICE_STATE_VALUE_SQL, reason: "" },
     SqlConst { name: "DELETE_DEVICE_STATE_SQL", file: "reset.rs", class: SqlClass::Prepared, sql: DELETE_DEVICE_STATE_SQL, reason: "" },
     SqlConst { name: "LOCKING_MODE_EXCLUSIVE_SQL", file: "reset.rs", class: SqlClass::Prepared, sql: LOCKING_MODE_EXCLUSIVE_SQL, reason: "" },
@@ -89,6 +93,13 @@ const INVENTORY: &[SqlConst] = &[
         class: SqlClass::OldSchema,
         sql: "",
         reason: "migration step SQL describing the v4 shapes; covered by the migration tests",
+    },
+    SqlConst {
+        name: "V6_DISPLAY_CONFIG_SQL",
+        file: "schema.rs",
+        class: SqlClass::OldSchema,
+        sql: "",
+        reason: "migration step SQL describing the v5 shapes; covered by the migration tests",
     },
     SqlConst {
         name: "REVISION_SNAPSHOT_PAIRS_SQL",
@@ -189,6 +200,7 @@ fn production_regions() -> Vec<(&'static str, &'static str)> {
     vec![
         ("mod.rs", include_str!("mod.rs")),
         ("cleanups.rs", include_str!("cleanups.rs")),
+        ("display.rs", include_str!("display.rs")),
         ("reset.rs", include_str!("reset.rs")),
         ("schema.rs", include_str!("schema.rs")),
         ("settings.rs", include_str!("settings.rs")),

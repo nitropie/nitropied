@@ -29,15 +29,17 @@ pub const MAX_SUBSCRIBERS: usize = 8;
 pub enum Topic {
     Bluetooth,
     Wifi,
+    Display,
 }
 
 impl Topic {
-    pub const ALL: [Topic; 2] = [Topic::Bluetooth, Topic::Wifi];
+    pub const ALL: [Topic; 3] = [Topic::Bluetooth, Topic::Wifi, Topic::Display];
 
     pub fn name(self) -> &'static str {
         match self {
             Topic::Bluetooth => "bluetooth",
             Topic::Wifi => "wifi",
+            Topic::Display => "display",
         }
     }
 
@@ -45,6 +47,7 @@ impl Topic {
         match name {
             "bluetooth" => Some(Topic::Bluetooth),
             "wifi" => Some(Topic::Wifi),
+            "display" => Some(Topic::Display),
             _ => None,
         }
     }
@@ -63,10 +66,18 @@ pub fn unavailable_wifi_snapshot() -> serde_json::Value {
         .expect("the Wi-Fi snapshot serializes to JSON")
 }
 
+pub fn unavailable_display_snapshot() -> serde_json::Value {
+    serde_json::to_value(crate::display::DisplayStatus::unavailable(
+        "the display status has not been read yet",
+    ))
+    .expect("the display status serializes to JSON")
+}
+
 pub(super) fn unavailable_snapshot(topic: Topic) -> serde_json::Value {
     match topic {
         Topic::Bluetooth => unavailable_bluetooth_snapshot(),
         Topic::Wifi => unavailable_wifi_snapshot(),
+        Topic::Display => unavailable_display_snapshot(),
     }
 }
 
@@ -180,11 +191,16 @@ impl DeviceSettingsAction {
     }
 }
 
-/// The read-only display operations authorized by `authorize_display`.
+/// The display operations. `Status` and `Resolve` need only the uid gate of
+/// `authorize_display`; the rest change the device selection and need
+/// `authorize_display_admin`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DisplayAction {
     Status,
     Resolve,
+    Apply,
+    Confirm,
+    Revert,
 }
 
 impl DisplayAction {
@@ -192,13 +208,26 @@ impl DisplayAction {
         match self {
             DisplayAction::Status => "display-status",
             DisplayAction::Resolve => "display-resolve",
+            DisplayAction::Apply => "display-apply",
+            DisplayAction::Confirm => "display-confirm",
+            DisplayAction::Revert => "display-revert",
         }
+    }
+
+    pub fn mutates(self) -> bool {
+        matches!(
+            self,
+            DisplayAction::Apply | DisplayAction::Confirm | DisplayAction::Revert
+        )
     }
 
     pub fn parse(name: &str) -> Option<Self> {
         match name {
             "display-status" => Some(DisplayAction::Status),
             "display-resolve" => Some(DisplayAction::Resolve),
+            "display-apply" => Some(DisplayAction::Apply),
+            "display-confirm" => Some(DisplayAction::Confirm),
+            "display-revert" => Some(DisplayAction::Revert),
             _ => None,
         }
     }
@@ -429,6 +458,12 @@ pub struct RpcPayload {
     /// The sizes a `display-resolve` caller can use. Absent means any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub accept: Option<Vec<crate::display::Size>>,
+    /// The output name of a `display-apply` request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<String>,
+    /// The canonical mode id of a `display-apply` request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
 }
 
 /// The passcode, guest-passcode and passphrase fields are the request's owned
