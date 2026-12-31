@@ -390,7 +390,7 @@ fn a_permanent_profile_may_subscribe_and_an_unknown_one_may_not() {
 fn display_apply_request(source: &str) -> RpcRequest {
     let mut request = device_settings_request("display-apply", source, None);
     request.payload.output = Some("HDMI-A-1".to_string());
-    request.payload.mode = Some("1280x720@60.00".to_string());
+    request.payload.mode = Some("1280x720@60".to_string());
     request
 }
 

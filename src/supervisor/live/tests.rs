@@ -387,9 +387,9 @@ fn display_update_returns_each_change_once_and_expiry_drops_the_candidate() {
         "no change, no event"
     );
 
-    display.apply("HDMI-A-1", "1280x720@60.00").unwrap();
+    display.apply("HDMI-A-1", "1280x720@60").unwrap();
     let applied = display_update(&display).unwrap().expect("applied");
-    assert_eq!(applied["pending"]["mode"], "1280x720@60.00");
+    assert_eq!(applied["pending"]["mode"], "1280x720@60");
 
     clock.advance(Duration::from_secs(14));
     assert!(display_update(&display).unwrap().is_none());
@@ -397,7 +397,7 @@ fn display_update_returns_each_change_once_and_expiry_drops_the_candidate() {
     let expired = display_update(&display).unwrap().expect("expired");
     assert!(expired["pending"].is_null());
     assert!(expired["stored"].is_null());
-    assert_eq!(expired["device"]["mode"]["id"], "1920x1080@60.00");
+    assert_eq!(expired["device"]["mode"]["id"], "1920x1080@60");
     assert!(display_update(&display).unwrap().is_none());
 }
 
@@ -424,7 +424,7 @@ fn the_poll_timeout_is_cut_to_the_pending_deadline() {
     let now = clock.now();
     let base = Duration::from_secs(60);
     assert_eq!(display_timeout(&display, base, now), base);
-    display.apply("HDMI-A-1", "1280x720@60.00").unwrap();
+    display.apply("HDMI-A-1", "1280x720@60").unwrap();
     assert_eq!(
         display_timeout(&display, base, now),
         Duration::from_secs(15)
@@ -446,14 +446,14 @@ fn the_poll_timeout_is_cut_to_the_pending_deadline() {
 #[test]
 fn the_display_event_names_the_change_and_the_state() {
     let snapshot = serde_json::json!({
-        "pending": {"output": "HDMI-A-1", "mode": "1280x720@60.00", "remainingMs": 1},
+        "pending": {"output": "HDMI-A-1", "mode": "1280x720@60", "remainingMs": 1},
         "stored": null,
         "problem": null,
         "outputs": [],
     });
     let fields = display_event_fields(crate::display::DisplayChange::Expired, &snapshot);
     assert_eq!(fields["change"], "expired");
-    assert_eq!(fields["pending"]["mode"], "1280x720@60.00");
+    assert_eq!(fields["pending"]["mode"], "1280x720@60");
     assert!(fields["stored"].is_null());
     assert!(
         fields.get("outputs").is_none(),

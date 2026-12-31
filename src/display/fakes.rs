@@ -5,11 +5,7 @@ use super::{DrmSource, Mode, Output};
 pub(crate) const CARD: &str = "/dev/dri/card1";
 
 pub(crate) fn mode(width: u32, height: u32, refresh_milli_hz: u32) -> Mode {
-    Mode::new(width, height, refresh_milli_hz, false)
-}
-
-pub(crate) fn interlaced(width: u32, height: u32, refresh_milli_hz: u32) -> Mode {
-    Mode::new(width, height, refresh_milli_hz, true)
+    Mode::new(width, height, refresh_milli_hz).expect("a mode with a canonical id")
 }
 
 /// A connected output has an index; a disconnected one has none.

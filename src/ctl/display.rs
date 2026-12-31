@@ -96,7 +96,7 @@ fn parse_apply(options: &DisplayOptions) -> Result<DisplayAction, Refusal> {
     let mode = options
         .mode
         .clone()
-        .ok_or_else(|| Refusal("display apply requires --mode <WxH@R[i]>".to_string()))?;
+        .ok_or_else(|| Refusal("display apply requires --mode <WxH@R>".to_string()))?;
     ModeId::parse(&mode).map_err(|err| Refusal(format!("--mode: {}", err.0)))?;
     Ok(DisplayAction::Apply { output, mode })
 }
@@ -104,7 +104,7 @@ fn parse_apply(options: &DisplayOptions) -> Result<DisplayAction, Refusal> {
 fn parse_resolve(options: &DisplayOptions) -> Result<DisplayAction, Refusal> {
     options.only("resolve", &["--prefer", "--accept"])?;
     let prefer = options.prefer.clone().ok_or_else(|| {
-        Refusal("display resolve requires --prefer <default|WxH@R[i]|max:WxH>".to_string())
+        Refusal("display resolve requires --prefer <default|WxH@R|max:WxH>".to_string())
     })?;
     Preference::parse(&prefer)?;
     let accept = match options.accept.as_deref() {
@@ -329,14 +329,14 @@ mod tests {
             "--output",
             "HDMI-A-1",
             "--mode",
-            "1920x1080@59.94",
+            "1920x1080@60",
         ])
         .command
         {
             Command::Display(DisplayAction::Apply { output, mode }) => {
                 assert_eq!(
                     (output.as_str(), mode.as_str()),
-                    ("HDMI-A-1", "1920x1080@59.94")
+                    ("HDMI-A-1", "1920x1080@60")
                 );
             }
             other => panic!("unexpected command {other:?}"),
@@ -385,7 +385,7 @@ mod tests {
                 "--output is not valid for 'display confirm'",
             ),
             (
-                &["display", "revert", "--mode", "1280x720@60.00"],
+                &["display", "revert", "--mode", "1280x720@60"],
                 "--mode is not valid for 'display revert'",
             ),
             (
@@ -395,7 +395,7 @@ mod tests {
                     "--prefer",
                     "default",
                     "--mode",
-                    "1280x720@60.00",
+                    "1280x720@60",
                 ],
                 "--mode is not valid for 'display resolve'",
             ),
@@ -406,14 +406,14 @@ mod tests {
                     "--output",
                     "HDMI-A-1",
                     "--mode",
-                    "1280x720@60.00",
+                    "1280x720@60",
                     "--prefer",
                     "default",
                 ],
                 "--prefer is not valid for 'display apply'",
             ),
             (
-                &["display", "apply", "--mode", "1280x720@60.00"],
+                &["display", "apply", "--mode", "1280x720@60"],
                 "requires --output",
             ),
             (
@@ -421,14 +421,7 @@ mod tests {
                 "requires --mode",
             ),
             (
-                &[
-                    "display",
-                    "apply",
-                    "--output",
-                    "",
-                    "--mode",
-                    "1280x720@60.00",
-                ],
+                &["display", "apply", "--output", "", "--mode", "1280x720@60"],
                 "requires --output",
             ),
             (

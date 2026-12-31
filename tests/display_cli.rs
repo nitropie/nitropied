@@ -50,7 +50,7 @@ impl DrmSource for Fixture {
 }
 
 fn mode(width: u32, height: u32, milli_hz: u32) -> Mode {
-    Mode::new(width, height, milli_hz, false)
+    Mode::new(width, height, milli_hz).expect("a mode with a canonical id")
 }
 
 fn monitor() -> Output {
@@ -211,7 +211,7 @@ fn status_prints_the_json_contract_with_json_flag_and_format_option() {
     let by_flag = json(&daemon.run(&["display", "status", "--json"]));
     let by_format = json(&daemon.run(&["display", "status", "-F", "json"]));
     assert_eq!(by_flag, by_format);
-    assert_eq!(by_flag["device"]["mode"]["id"], "1920x1080@60.00");
+    assert_eq!(by_flag["device"]["mode"]["id"], "1920x1080@60");
     assert_eq!(by_flag["outputs"][0]["name"], "HDMI-A-1");
     assert_eq!(by_flag["outputs"][0]["modes"].as_array().unwrap().len(), 3);
     assert!(by_flag["stored"].is_null() && by_flag["pending"].is_null());
@@ -236,7 +236,7 @@ fn status_table_lists_outputs_and_the_device() {
         "/dev/dri/card1",
         "yes",
         "0",
-        "1920x1080@60.00",
+        "1920x1080@60",
         "3",
     ] {
         assert!(row.contains(cell), "missing {cell}: {row}");
@@ -248,14 +248,14 @@ fn status_table_lists_outputs_and_the_device() {
     for column in ["MODE", "CAP", "CAP_IGNORED", "STORED", "PENDING"] {
         assert!(device.contains(column), "missing {column}: {device}");
     }
-    assert!(table.contains("HDMI-A-1  1920x1080@60.00"), "{table}");
+    assert!(table.contains("HDMI-A-1  1920x1080@60"), "{table}");
 }
 
 #[test]
 fn resolve_sends_the_preference_and_prints_the_answer() {
     let mut daemon = Daemon::new("resolve-json", Ok(vec![monitor()]));
     let answer = json(&daemon.run(&["display", "resolve", "--prefer", "max:1280x720", "--json"]));
-    assert_eq!(answer["mode"]["id"], "1280x720@60.00");
+    assert_eq!(answer["mode"]["id"], "1280x720@60");
     assert_eq!(answer["reason"], "max");
     assert_eq!(answer["output"]["index"], 0);
     assert_eq!(
@@ -287,10 +287,7 @@ fn resolve_sends_the_accept_sizes_and_the_table_shows_the_reason() {
     let table = stdout(&output);
     assert!(table.lines().next().unwrap().contains("REASON"), "{table}");
     let row = table.lines().nth(1).expect("row");
-    assert!(
-        row.contains("1280x720@60.00") && row.contains("max"),
-        "{row}"
-    );
+    assert!(row.contains("1280x720@60") && row.contains("max"), "{row}");
     assert_eq!(
         daemon.requests[0].accept,
         Some(vec![(1280, 720), (720, 480)])
@@ -317,10 +314,10 @@ fn malformed_display_commands_exit_two_without_using_the_socket() {
         &["display", "status", "--prefer", "default"],
         &["display", "status", "--accept", "any"],
         &["display", "confirm", "--output", "HDMI-A-1"],
-        &["display", "revert", "--mode", "1280x720@60.00"],
+        &["display", "revert", "--mode", "1280x720@60"],
         &["display", "apply"],
         &["display", "apply", "--output", "HDMI-A-1"],
-        &["display", "apply", "--mode", "1280x720@60.00"],
+        &["display", "apply", "--mode", "1280x720@60"],
         &[
             "display", "apply", "--output", "HDMI-A-1", "--mode", "1280x720",
         ],
@@ -330,7 +327,7 @@ fn malformed_display_commands_exit_two_without_using_the_socket() {
             "--output",
             "HDMI-A-1",
             "--mode",
-            "1280x720@60.00",
+            "1280x720@60",
             "--prefer",
             "default",
         ],
@@ -361,7 +358,7 @@ fn malformed_display_commands_exit_two_without_using_the_socket() {
             "--prefer",
             "default",
             "--accept",
-            "1280x720@60.00",
+            "1280x720@60",
         ],
         &["display", "resolve", "--prefer", "default", "extra"],
         &["status", "--prefer", "default"],
@@ -446,11 +443,11 @@ fn apply_args(mode: &str) -> Vec<&str> {
 #[test]
 fn apply_confirm_and_revert_send_their_requests_and_show_the_verdict() {
     let mut daemon = Daemon::new("transaction", Ok(vec![monitor()]));
-    let applied = daemon.run(&apply_args("1280x720@60.00"));
+    let applied = daemon.run(&apply_args("1280x720@60"));
     let sent = &daemon.requests[0];
     assert_eq!(sent.action, "display-apply");
     assert_eq!(sent.output.as_deref(), Some("HDMI-A-1"));
-    assert_eq!(sent.mode.as_deref(), Some("1280x720@60.00"));
+    assert_eq!(sent.mode.as_deref(), Some("1280x720@60"));
     if sys::geteuid() != 0 {
         assert_eq!(applied.status.code(), Some(2));
         assert!(
@@ -473,14 +470,10 @@ fn apply_confirm_and_revert_send_their_requests_and_show_the_verdict() {
         return;
     }
     let pending = json(&applied);
-    assert_eq!(pending["pending"]["mode"], "1280x720@60.00");
+    assert_eq!(pending["pending"]["mode"], "1280x720@60");
     let table = daemon.run(&["display", "confirm", "-F", "table"]);
     assert!(table.status.success(), "{}", stderr(&table));
-    assert!(
-        stdout(&table).contains("1280x720@60.00"),
-        "{}",
-        stdout(&table)
-    );
+    assert!(stdout(&table).contains("1280x720@60"), "{}", stdout(&table));
     let nothing = daemon.run(&["display", "revert"]);
     assert_eq!(nothing.status.code(), Some(2));
     assert!(

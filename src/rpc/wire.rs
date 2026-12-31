@@ -451,7 +451,7 @@ pub struct RpcPayload {
     /// redacted in Debug output and zeroed when the payload is dropped.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub passphrase: Option<crate::wifi::Secret>,
-    /// The preference of a `display-resolve` request: `default`, `WxH@R[i]`
+    /// The preference of a `display-resolve` request: `default`, `WxH@R`
     /// or `max:WxH`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prefer: Option<String>,

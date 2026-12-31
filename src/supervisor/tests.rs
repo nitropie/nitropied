@@ -1189,15 +1189,15 @@ fn daemon_loop_publishes_display_changes_and_the_expiry_to_subscribers() {
     assert_eq!(reply["status"], "ok", "{reply}");
     let initial = &reply["result"]["snapshots"]["display"];
     assert!(initial["pending"].is_null());
-    assert_eq!(initial["device"]["mode"]["id"], "1920x1080@60.00");
+    assert_eq!(initial["device"]["mode"]["id"], "1920x1080@60");
 
     supervisor
         .display
-        .apply("HDMI-A-1", "1280x720@60.00")
+        .apply("HDMI-A-1", "1280x720@60")
         .expect("apply");
     pump_daemon(&mut supervisor, 8);
     let applied = next_display_event(fd);
-    assert_eq!(applied["pending"]["mode"], "1280x720@60.00");
+    assert_eq!(applied["pending"]["mode"], "1280x720@60");
 
     assert!(supervisor.daemon_timeout(Instant::now()) <= Duration::from_secs(15));
     clock.advance(Duration::from_secs(15));

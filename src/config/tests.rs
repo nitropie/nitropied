@@ -765,14 +765,14 @@ fn spec_display_carries_the_cap_and_the_default_mode_into_the_layout() {
     let mut value = config();
     value["spec"]["display"] = json!({
         "maxMode": { "width": 1920, "height": 1080 },
-        "defaultMode": "1920x1080@59.94"
+        "defaultMode": "1920x1080@60"
     });
     let derived = parse(&value).expect("parse");
     let cap = derived.display.max_mode.expect("cap");
     assert_eq!((cap.width, cap.height), (1920, 1080));
     assert_eq!(
         derived.display.default_mode.expect("default").to_string(),
-        "1920x1080@59.94"
+        "1920x1080@60"
     );
     value["spec"]["display"] = json!({ "maxMode": null, "defaultMode": null });
     assert_eq!(

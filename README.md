@@ -62,7 +62,7 @@ device selection and are admin only (see Changing the selection).
 
 ```json
 { "display": { "maxMode": { "width": 1920, "height": 1080 },
-               "defaultMode": "1920x1080@60.00" } }
+               "defaultMode": "1920x1080@60" } }
 ```
 
 `maxMode` (or `null`) caps the offered modes: a mode is valid when its width and
@@ -71,10 +71,17 @@ used when no selection is stored; `null` selects the monitor's preferred mode.
 Dimensions must be positive and the mode id canonical, or the configuration is
 rejected.
 
-**Vocabulary.** A canonical mode id is `WxH@R` with `R` in Hz to two decimals
-and an `i` suffix for interlaced modes: `1920x1080@60.00`, `1920x1080@59.94`,
-`1920x1080@50.00i`. Of modes with the same id the first in DRM order is kept.
-Interlaced modes report the field rate. A preference is `default`, an exact
+**Vocabulary.** A canonical mode id is `WxH@R` with `R` the refresh rate in
+whole hertz, rounded half up from the exact rate: `1920x1080@60` (also the id of
+a 59.94 Hz mode), `1920x1080@50`. The earlier two-decimal ids (`@60.00`,
+`@59.94`) and interlaced ids (`@50i`, `@50.00i`) are refused everywhere a mode
+id is read: `defaultMode`, `display apply`, `display resolve` and the stored
+selection (a stored row in the old form is ignored and the device mode is
+chosen as if nothing were stored). Interlaced modes are never offered. Of
+progressive modes with the same id (60.00 Hz and 59.94 Hz both give `@60`) the
+first in DRM order is kept. Each mode carries `refreshHz` (the integer of the
+id) and `refreshMilliHz` (the exact rate, for information); `interlaced` is
+always `false` and stays for older clients. A preference is `default`, an exact
 mode id, or `max:WxH` (the largest valid mode within `W`x`H`).
 
 **Resolution.** The device output is the stored one while it is connected, else
@@ -83,11 +90,11 @@ cap; when none fits the cap, the cap is ignored for that output and
 `capIgnored` is `true`. The device mode is the stored mode (only when the stored
 output is the device output), else `defaultMode`, else the monitor's preferred
 mode, each only if valid, else the largest valid mode by area and then
-refresh. `resolve` answers `default` with the device mode; an exact preference
-with that mode when it is valid and accepted; `max:WxH` with the largest
+whole-hertz refresh. `resolve` answers `default` with the device mode; an
+exact preference with that mode when it is valid and accepted; `max:WxH` with the largest
 accepted valid mode within the limit, choosing the refresh rate equal to the
-device mode's, else the nearest (ties go to the higher rate), preferring
-progressive over interlaced at equal rates. Anything unsatisfiable resolves to
+device mode's in whole hertz, else the nearest (ties go to the higher rate).
+Anything unsatisfiable resolves to
 the device mode with reason `fallback`. A pending change that awaits
 confirmation counts as the stored selection.
 
@@ -99,23 +106,25 @@ is empty. The result:
   "outputs": [
     { "name": "HDMI-A-1", "card": "/dev/dri/card1", "connected": true,
       "index": 0,
-      "preferred": { "id": "1920x1080@60.00", "width": 1920, "height": 1080,
-                     "refreshMilliHz": 60000, "interlaced": false },
-      "modes": [ { "id": "1920x1080@60.00", "width": 1920, "height": 1080,
-                   "refreshMilliHz": 60000, "interlaced": false } ] }
+      "preferred": { "id": "1920x1080@60", "width": 1920, "height": 1080,
+                     "refreshHz": 60, "refreshMilliHz": 60000,
+                     "interlaced": false },
+      "modes": [ { "id": "1920x1080@60", "width": 1920, "height": 1080,
+                   "refreshHz": 60, "refreshMilliHz": 60000,
+                   "interlaced": false } ] }
   ],
   "cap": { "width": 1920, "height": 1080 },
   "capIgnored": false,
-  "defaultMode": "1920x1080@60.00",
-  "stored": { "output": "HDMI-A-1", "mode": "1920x1080@60.00",
+  "defaultMode": "1920x1080@60",
+  "stored": { "output": "HDMI-A-1", "mode": "1920x1080@60",
               "updatedBy": "<profile id>", "updatedAt": "<RFC 3339>" },
-  "pending": { "output": "HDMI-A-1", "mode": "1280x720@60.00",
+  "pending": { "output": "HDMI-A-1", "mode": "1280x720@60",
                "remainingMs": 7500 },
   "device": { "output": { "name": "HDMI-A-1", "card": "/dev/dri/card1",
                           "index": 0 },
-              "mode": { "id": "1920x1080@60.00", "width": 1920,
-                        "height": 1080, "refreshMilliHz": 60000,
-                        "interlaced": false },
+              "mode": { "id": "1920x1080@60", "width": 1920,
+                        "height": 1080, "refreshHz": 60,
+                        "refreshMilliHz": 60000, "interlaced": false },
               "validModes": [ "..." ] },
   "problem": null
 }
@@ -136,8 +145,8 @@ any, an empty list is refused). `accept` narrows the candidates of exact and
 
 ```json
 { "output": { "name": "HDMI-A-1", "card": "/dev/dri/card1", "index": 0 },
-  "mode": { "id": "1280x720@60.00", "width": 1280, "height": 720,
-            "refreshMilliHz": 60000, "interlaced": false },
+  "mode": { "id": "1280x720@60", "width": 1280, "height": 720,
+            "refreshHz": 60, "refreshMilliHz": 60000, "interlaced": false },
   "reason": "max" }
 ```
 

@@ -2,9 +2,9 @@ use super::*;
 use crate::display::fakes::{monitor, FakeDrm, ManualClock, MemoryStore};
 use crate::display::Size;
 
-const FULL: &str = "1920x1080@60.00";
-const HD: &str = "1280x720@60.00";
-const UHD: &str = "3840x2160@30.00";
+const FULL: &str = "1920x1080@60";
+const HD: &str = "1280x720@60";
+const UHD: &str = "3840x2160@30";
 
 struct Rig {
     live: LiveDisplay,
@@ -79,7 +79,11 @@ fn apply_refuses_choices_the_live_snapshot_cannot_honour() {
         ("DP-9", FULL, "unknown display output"),
         ("HDMI-A-2", FULL, "is not connected"),
         ("HDMI-A-1", "1920x1080", "not a canonical mode id"),
-        ("HDMI-A-1", "1024x768@60.00", "is not available"),
+        ("HDMI-A-1", "1920x1080@60.00", "not a canonical mode id"),
+        ("HDMI-A-1", "1920x1080@59.94", "not a canonical mode id"),
+        ("HDMI-A-1", "1920x1080@50i", "not a canonical mode id"),
+        ("HDMI-A-1", "1920x1080@50.00i", "not a canonical mode id"),
+        ("HDMI-A-1", "1024x768@60", "is not available"),
         ("HDMI-A-1", UHD, "is not available"),
     ] {
         let err = rig.live.apply(output, mode).expect_err(needle);

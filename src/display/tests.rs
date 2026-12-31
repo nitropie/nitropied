@@ -1,6 +1,6 @@
 use super::control::{build_status, PendingTransaction, StoredDisplay};
 use super::enumerate::{card_paths, outputs_from_connectors, pick_card};
-use super::fakes::{interlaced, mode, monitor, output, FakeDrm, CARD};
+use super::fakes::{mode, monitor, output, FakeDrm, CARD};
 use super::resolve::{device, resolve, Reason, ResolveError, Selection};
 use super::*;
 use crate::sys::drm::{RawConnector, RawMode};
@@ -44,18 +44,11 @@ fn answer_mode(answer: &Answer) -> String {
 
 #[test]
 fn canonical_mode_ids_round_trip() {
-    for text in [
-        "1920x1080@60.00",
-        "1920x1080@59.94",
-        "1920x1080@50.00i",
-        "720x480@59.94i",
-        "3840x2160@30.00",
-    ] {
+    for text in ["1920x1080@60", "1920x1080@50", "720x480@60", "3840x2160@30"] {
         assert_eq!(id(text).to_string(), text);
     }
-    assert_eq!(id("1920x1080@59.94").centi_hz, 5994);
-    assert!(id("1920x1080@50.00i").interlaced);
-    assert!(!id("1920x1080@50.00").interlaced);
+    assert_eq!(id("1920x1080@60").hz, 60);
+    assert_eq!(id("3840x2160@30").size, size(3840, 2160));
 }
 
 #[test]
@@ -63,24 +56,23 @@ fn malformed_mode_ids_are_rejected() {
     for text in [
         "",
         "1920x1080",
-        "1920x1080@60",
-        "1920x1080@60.0",
-        "1920x1080@60.000",
-        "1920x1080@.50",
-        "01920x1080@60.00",
-        "1920x1080@060.00",
-        "0x1080@60.00",
-        "1920x0@60.00",
-        "1920x1080@0.00",
-        "1920x1080@60.00I",
-        "1920x1080@60.00ii",
-        "1920x1080@-60.00",
-        "1920x1080@6e1.00",
-        "1920x1080@60.+5",
-        " 1920x1080@60.00",
-        "1920X1080@60.00",
-        "65536x1080@60.00",
-        "1920x1080@99999999999.00",
+        "1920x1080@",
+        "1920x1080@60.",
+        "1920x1080@.5",
+        "01920x1080@60",
+        "1920x1080@060",
+        "1920x1080@00",
+        "0x1080@60",
+        "1920x0@60",
+        "1920x1080@0",
+        "1920x1080@-60",
+        "1920x1080@6e1",
+        "1920x1080@+60",
+        "1920x1080@ 60",
+        " 1920x1080@60",
+        "1920X1080@60",
+        "65536x1080@60",
+        "1920x1080@99999999999",
         "max:1920x1080",
     ] {
         assert!(ModeId::parse(text).is_err(), "{text:?} must be rejected");
@@ -88,57 +80,98 @@ fn malformed_mode_ids_are_rejected() {
 }
 
 #[test]
-fn mode_ids_follow_the_refresh_rounded_to_hundredths() {
-    assert_eq!(mode(1920, 1080, 59_940).id.to_string(), "1920x1080@59.94");
-    assert_eq!(mode(1920, 1080, 59_995).id.to_string(), "1920x1080@60.00");
-    assert_eq!(mode(1920, 1080, 59_994).id.to_string(), "1920x1080@59.99");
-    assert_eq!(
-        interlaced(1920, 1080, 50_000).id.to_string(),
-        "1920x1080@50.00i"
-    );
+fn the_earlier_two_decimal_and_interlaced_ids_are_refused_with_the_reason() {
+    for text in [
+        "1920x1080@60.00",
+        "1920x1080@59.94",
+        "1920x1080@60.0",
+        "1920x1080@60.000",
+        "1920x1080@50i",
+        "1920x1080@50.00i",
+        "720x480@59.94i",
+        "1920x1080@60.00I",
+    ] {
+        let err = ModeId::parse(text).expect_err(text);
+        assert!(
+            err.0.contains("whole hertz") && err.0.contains("two-decimal"),
+            "{text:?}: {}",
+            err.0
+        );
+        assert!(
+            serde_json::from_value::<ModeId>(serde_json::json!(text)).is_err(),
+            "{text:?} must not deserialize"
+        );
+    }
+}
+
+#[test]
+fn mode_ids_round_the_refresh_to_whole_hertz_half_up() {
+    for (milli_hz, expected) in [
+        (60_000, "1920x1080@60"),
+        (59_940, "1920x1080@60"),
+        (50_000, "1920x1080@50"),
+        (59_500, "1920x1080@60"),
+        (59_499, "1920x1080@59"),
+        (24_000, "1920x1080@24"),
+        (23_976, "1920x1080@24"),
+        (500, "1920x1080@1"),
+    ] {
+        assert_eq!(
+            mode(1920, 1080, milli_hz).id.to_string(),
+            expected,
+            "{milli_hz} mHz"
+        );
+    }
+}
+
+#[test]
+fn a_mode_carries_the_integer_and_the_exact_refresh() {
+    let mode = mode(1920, 1080, 59_940);
+    assert_eq!((mode.refresh_hz, mode.refresh_milli_hz), (60, 59_940));
+    let json = serde_json::to_value(&mode).expect("serialize");
+    assert_eq!(json["refreshHz"], 60);
+    assert_eq!(json["refreshMilliHz"], 59_940);
+    assert_eq!(json["id"], "1920x1080@60");
+    assert_eq!(json["interlaced"], false);
+    assert_eq!(serde_json::from_value::<Mode>(json).expect("parse"), mode);
+}
+
+#[test]
+fn a_rate_that_rounds_to_zero_has_no_mode() {
+    assert!(Mode::new(1920, 1080, 499).is_none());
+    assert!(Mode::new(1920, 1080, 0).is_none());
+    assert!(Mode::new(0, 1080, 60_000).is_none());
+    assert!(Mode::new(1920, 0, 60_000).is_none());
 }
 
 #[test]
 fn refresh_is_computed_from_the_drm_timings_like_the_kernel_does() {
     assert_eq!(
-        refresh_milli_hz(148_500, 2200, 1125, 0, false, false),
+        refresh_milli_hz(148_500, 2200, 1125, 0, false),
         Some(60_000)
     );
     assert_eq!(
-        refresh_milli_hz(148_352, 2200, 1125, 0, false, false),
+        refresh_milli_hz(148_352, 2200, 1125, 0, false),
         Some(59_940)
     );
-    assert_eq!(
-        refresh_milli_hz(74_250, 2200, 1125, 0, true, false),
-        Some(60_000)
-    );
-    assert_eq!(
-        refresh_milli_hz(50_350, 800, 525, 0, false, true),
-        Some(59_940)
-    );
-    assert_eq!(
-        refresh_milli_hz(50_350, 800, 525, 2, false, false),
-        Some(59_940)
-    );
-    assert_eq!(
-        refresh_milli_hz(50_350, 800, 525, 1, false, false),
-        Some(119_881)
-    );
+    assert_eq!(refresh_milli_hz(50_350, 800, 525, 0, true), Some(59_940));
+    assert_eq!(refresh_milli_hz(50_350, 800, 525, 2, false), Some(59_940));
+    assert_eq!(refresh_milli_hz(50_350, 800, 525, 1, false), Some(119_881));
 }
 
 #[test]
 fn timings_that_describe_no_signal_have_no_refresh() {
-    assert_eq!(refresh_milli_hz(0, 2200, 1125, 0, false, false), None);
-    assert_eq!(refresh_milli_hz(148_500, 0, 1125, 0, false, false), None);
-    assert_eq!(refresh_milli_hz(148_500, 2200, 0, 0, false, false), None);
+    assert_eq!(refresh_milli_hz(0, 2200, 1125, 0, false), None);
+    assert_eq!(refresh_milli_hz(148_500, 0, 1125, 0, false), None);
+    assert_eq!(refresh_milli_hz(148_500, 2200, 0, 0, false), None);
 }
 
 #[test]
 fn preferences_parse_to_the_three_forms() {
     assert_eq!(Preference::parse("default").unwrap(), Preference::Default);
     assert_eq!(
-        Preference::parse("1920x1080@59.94").unwrap(),
-        Preference::Exact(id("1920x1080@59.94"))
+        Preference::parse("1920x1080@60").unwrap(),
+        Preference::Exact(id("1920x1080@60"))
     );
     assert_eq!(
         Preference::parse("max:1280x720").unwrap(),
@@ -154,11 +187,17 @@ fn malformed_preferences_are_rejected() {
         "defaults",
         "max:",
         "max:1920",
-        "max:1920x1080@60.00",
+        "max:1920x1080@60",
         "max:0x720",
         "max:1280x720i",
         "fast",
         "1920x1080",
+        "1920x1080@60.00",
+        "1920x1080@59.94",
+        "1920x1080@50i",
+        "1920x1080@50.00i",
+        "1920x1080@0",
+        "1920x1080@060",
     ] {
         assert!(
             Preference::parse(text).is_err(),
@@ -270,33 +309,100 @@ fn the_first_of_duplicate_mode_ids_is_kept_in_drm_order() {
             1,
             true,
             vec![
-                raw(148_500, 1920, 1080, 2200, 1125, 0, false),
+                raw(148_352, 1920, 1080, 2200, 1125, 0, false),
                 raw(74_250, 1280, 720, 1650, 750, 0, false),
-                raw(148_501, 1920, 1080, 2200, 1125, 0, false),
+                raw(148_500, 1920, 1080, 2200, 1125, 0, false),
             ],
         )],
     );
     let modes = &outputs[0].modes;
     assert_eq!(modes.len(), 2);
-    assert_eq!(modes[0].refresh_milli_hz, 60_000);
-    assert_eq!(modes[0].id.to_string(), "1920x1080@60.00");
-    assert_eq!(modes[1].id.to_string(), "1280x720@60.00");
+    assert_eq!(modes[0].refresh_milli_hz, 59_940, "59.94 Hz came first");
+    assert_eq!(modes[0].id.to_string(), "1920x1080@60");
+    assert_eq!(modes[1].id.to_string(), "1280x720@60");
+
+    let reversed = outputs_from_connectors(
+        CARD,
+        &[connector(
+            11,
+            1,
+            true,
+            vec![
+                raw(148_500, 1920, 1080, 2200, 1125, 0, false),
+                raw(148_352, 1920, 1080, 2200, 1125, 0, false),
+            ],
+        )],
+    );
+    assert_eq!(reversed[0].modes.len(), 1);
+    assert_eq!(reversed[0].modes[0].refresh_milli_hz, 60_000);
 }
 
 #[test]
-fn interlaced_modes_carry_the_flag_and_the_field_rate() {
+fn interlaced_modes_are_dropped_even_when_nothing_else_is_left() {
     let outputs = outputs_from_connectors(
         CARD,
         &[connector(
             11,
             1,
             true,
-            vec![raw(74_250, 1920, 1080, 2640, 1125, 1 << 4, false)],
+            vec![
+                raw(74_250, 1920, 1080, 2640, 1125, 1 << 4, false),
+                raw(148_500, 1920, 1080, 2200, 1125, 0, false),
+                raw(13_500, 720, 480, 858, 525, 1 << 4, false),
+            ],
         )],
     );
-    let mode = &outputs[0].modes[0];
-    assert!(mode.interlaced);
-    assert_eq!(mode.id.to_string(), "1920x1080@50.00i");
+    let ids: Vec<String> = outputs[0].modes.iter().map(|m| m.id.to_string()).collect();
+    assert_eq!(ids, ["1920x1080@60"]);
+    assert!(outputs[0].modes.iter().all(|mode| !mode.interlaced));
+
+    let only_interlaced = outputs_from_connectors(
+        CARD,
+        &[connector(
+            11,
+            1,
+            true,
+            vec![raw(74_250, 1920, 1080, 2640, 1125, 1 << 4, true)],
+        )],
+    );
+    assert!(only_interlaced[0].modes.is_empty());
+    assert!(only_interlaced[0].preferred.is_none());
+}
+
+#[test]
+fn an_interlaced_preferred_mode_is_never_the_preferred_mode() {
+    let outputs = outputs_from_connectors(
+        CARD,
+        &[connector(
+            11,
+            1,
+            true,
+            vec![
+                raw(74_250, 1920, 1080, 2640, 1125, 1 << 4, true),
+                raw(148_500, 1920, 1080, 2200, 1125, 0, false),
+                raw(74_250, 1280, 720, 1650, 750, 0, true),
+            ],
+        )],
+    );
+    let preferred = outputs[0].preferred.as_ref().expect("preferred");
+    assert_eq!(
+        preferred.id.to_string(),
+        "1280x720@60",
+        "the first progressive mode the kernel flags"
+    );
+    let unflagged = outputs_from_connectors(
+        CARD,
+        &[connector(
+            11,
+            1,
+            true,
+            vec![
+                raw(74_250, 1920, 1080, 2640, 1125, 1 << 4, true),
+                raw(148_500, 1920, 1080, 2200, 1125, 0, false),
+            ],
+        )],
+    );
+    assert!(unflagged[0].preferred.is_none());
 }
 
 #[test]
@@ -310,13 +416,13 @@ fn the_preferred_mode_is_the_first_flagged_one_mapped_to_its_kept_duplicate() {
             vec![
                 raw(74_250, 1280, 720, 1650, 750, 0, false),
                 raw(148_500, 1920, 1080, 2200, 1125, 0, false),
-                raw(148_501, 1920, 1080, 2200, 1125, 0, true),
+                raw(148_352, 1920, 1080, 2200, 1125, 0, true),
                 raw(27_000, 720, 480, 858, 525, 0, true),
             ],
         )],
     );
     let preferred = outputs[0].preferred.as_ref().expect("preferred");
-    assert_eq!(preferred.id.to_string(), "1920x1080@60.00");
+    assert_eq!(preferred.id.to_string(), "1920x1080@60");
     assert_eq!(
         preferred.refresh_milli_hz, 60_000,
         "the kept first duplicate"
@@ -354,7 +460,7 @@ fn timings_without_a_signal_are_dropped() {
         )],
     );
     assert_eq!(outputs[0].modes.len(), 1);
-    assert_eq!(outputs[0].modes[0].id.to_string(), "1280x720@60.00");
+    assert_eq!(outputs[0].modes[0].id.to_string(), "1280x720@60");
     assert!(
         outputs[0].preferred.is_none(),
         "the flagged timing was dropped"
@@ -423,6 +529,34 @@ impl Drop for Scratch {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn open_fds_below(directory: &std::path::Path) -> Vec<PathBuf> {
+    std::fs::read_dir("/proc/self/fd")
+        .expect("fd table")
+        .filter_map(|entry| std::fs::read_link(entry.ok()?.path()).ok())
+        .filter(|target| target.starts_with(directory))
+        .collect()
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn the_kernel_source_holds_no_card_fd_between_or_after_requests() {
+    let scratch = Scratch::new("no-held-fd");
+    for name in ["card0", "card1"] {
+        std::fs::write(scratch.0.join(name), b"").expect("card stand-in");
+    }
+    let source = KernelDrm::new(&scratch.0);
+    for _ in 0..3 {
+        let err = source.outputs().expect_err("a regular file is no KMS card");
+        assert!(err.contains("cannot read the DRM card"), "{err}");
+        assert_eq!(
+            open_fds_below(&scratch.0),
+            Vec::<PathBuf>::new(),
+            "an fd on a card outlived the request"
+        );
+    }
+}
+
 #[test]
 fn only_card_nodes_are_listed_in_numeric_order() {
     let scratch = Scratch::new("cards");
@@ -477,11 +611,11 @@ fn spec(value: serde_json::Value) -> Result<DisplayConfig, String> {
 fn a_display_spec_carries_the_cap_and_the_default_mode() {
     let parsed = spec(serde_json::json!({
         "maxMode": {"width": 1920, "height": 1080},
-        "defaultMode": "1280x720@60.00"
+        "defaultMode": "1280x720@60"
     }))
     .unwrap();
     assert_eq!(parsed.max_mode, Some(size(1920, 1080)));
-    assert_eq!(parsed.default_mode, Some(id("1280x720@60.00")));
+    assert_eq!(parsed.default_mode, Some(id("1280x720@60")));
     let nulls = spec(serde_json::json!({"maxMode": null, "defaultMode": null})).unwrap();
     assert_eq!(nulls, DisplayConfig::default());
     assert_eq!(
@@ -500,7 +634,11 @@ fn invalid_display_specs_are_rejected() {
         serde_json::json!({"maxMode": {"width": 1920, "height": 1080, "depth": 8}}),
         serde_json::json!({"maxMode": "1920x1080"}),
         serde_json::json!({"defaultMode": "1920x1080"}),
-        serde_json::json!({"defaultMode": "1920x1080@60"}),
+        serde_json::json!({"defaultMode": "1920x1080@60.00"}),
+        serde_json::json!({"defaultMode": "1920x1080@59.94"}),
+        serde_json::json!({"defaultMode": "1920x1080@50i"}),
+        serde_json::json!({"defaultMode": "1920x1080@50.00i"}),
+        serde_json::json!({"defaultMode": "1920x1080@0"}),
         serde_json::json!({"defaultMode": "default"}),
         serde_json::json!({"defaultMode": 60}),
         serde_json::json!({"colorDepth": 24}),
@@ -508,6 +646,11 @@ fn invalid_display_specs_are_rejected() {
     for case in cases {
         assert!(spec(case.clone()).is_err(), "{case} must be rejected");
     }
+    let old = spec(serde_json::json!({"defaultMode": "1920x1080@59.94"})).unwrap_err();
+    assert!(
+        old.contains("display.defaultMode") && old.contains("whole hertz"),
+        "{old}"
+    );
 }
 
 fn dp_output() -> Output {
@@ -528,7 +671,7 @@ fn the_device_output_is_the_stored_one_while_it_is_connected() {
     let outputs = [monitor(), dp_output()];
     let selection = Selection {
         output: "DP-1",
-        mode: "1920x1080@60.00",
+        mode: "1920x1080@60",
     };
     let found = device(&outputs, &config(None, None), Some(selection)).unwrap();
     assert_eq!(found.output.name, "DP-1");
@@ -544,7 +687,7 @@ fn a_disconnected_or_unknown_stored_output_falls_back_to_the_first_connected_one
         let outputs = [gone.clone(), monitor()];
         let selection = Selection {
             output: stored,
-            mode: "1920x1080@60.00",
+            mode: "1920x1080@60",
         };
         let found = device(&outputs, &config(None, None), Some(selection)).unwrap();
         assert_eq!(found.output.name, "HDMI-A-1", "stored {stored}");
@@ -566,7 +709,7 @@ fn a_disconnected_output_is_never_the_device_whatever_its_index() {
     let outputs = [off, monitor()];
     let selection = Selection {
         output: "DP-1",
-        mode: "1920x1080@60.00",
+        mode: "1920x1080@60",
     };
     let found = device(&outputs, &config(None, None), Some(selection)).unwrap();
     assert_eq!(found.output.name, "HDMI-A-1");
@@ -611,13 +754,13 @@ fn the_cap_hides_larger_modes_in_every_answer() {
         .iter()
         .all(|mode| mode.width <= 1920 && mode.height <= 1080));
     assert_eq!(found.valid.len(), 4);
-    let answer = ask(&outputs, &cfg, None, "3840x2160@30.00", &Accept::Any).unwrap();
+    let answer = ask(&outputs, &cfg, None, "3840x2160@30", &Accept::Any).unwrap();
     assert_eq!(answer.reason, Reason::Fallback);
-    assert_eq!(answer_mode(&answer), "1920x1080@60.00");
+    assert_eq!(answer_mode(&answer), "1920x1080@60");
     let answer = ask(&outputs, &cfg, None, "max:3840x2160", &Accept::Any).unwrap();
     assert_eq!(
         answer_mode(&answer),
-        "1920x1080@60.00",
+        "1920x1080@60",
         "max never exceeds the cap"
     );
 }
@@ -633,7 +776,7 @@ fn the_cap_applies_to_the_cap_width_and_height_separately() {
     let wide = [wide];
     let found = device(&wide, &config(Some(size(1920, 1080)), None), None).unwrap();
     let ids: Vec<String> = found.valid.iter().map(|mode| mode.id.to_string()).collect();
-    assert_eq!(ids, ["1280x800@60.00"], "1920x1200 is taller than the cap");
+    assert_eq!(ids, ["1280x800@60"], "1920x1200 is taller than the cap");
 }
 
 #[test]
@@ -648,7 +791,7 @@ fn a_cap_that_excludes_every_mode_is_ignored_for_that_output_and_reported() {
     let found = device(&outputs, &cfg, None).unwrap();
     assert!(found.cap_ignored);
     assert_eq!(found.valid.len(), 2);
-    assert_eq!(found.mode.id.to_string(), "2560x1440@60.00");
+    assert_eq!(found.mode.id.to_string(), "2560x1440@60");
     let status = build_status(outputs.to_vec(), &cfg, None, None);
     assert!(status.cap_ignored);
     assert_eq!(status.cap, Some(size(1920, 1080)));
@@ -659,9 +802,9 @@ fn the_device_mode_prefers_stored_then_default_then_preferred() {
     let outputs = [monitor()];
     let stored = Selection {
         output: "HDMI-A-1",
-        mode: "1280x720@60.00",
+        mode: "1280x720@60",
     };
-    let cfg = config(None, Some("1920x1080@50.00"));
+    let cfg = config(None, Some("1920x1080@50"));
     let pick = |selection, cfg: &DisplayConfig| {
         device(&outputs, cfg, selection)
             .unwrap()
@@ -669,9 +812,9 @@ fn the_device_mode_prefers_stored_then_default_then_preferred() {
             .id
             .to_string()
     };
-    assert_eq!(pick(Some(stored), &cfg), "1280x720@60.00");
-    assert_eq!(pick(None, &cfg), "1920x1080@50.00");
-    assert_eq!(pick(None, &config(None, None)), "1920x1080@60.00");
+    assert_eq!(pick(Some(stored), &cfg), "1280x720@60");
+    assert_eq!(pick(None, &cfg), "1920x1080@50");
+    assert_eq!(pick(None, &config(None, None)), "1920x1080@60");
 }
 
 #[test]
@@ -679,13 +822,13 @@ fn an_invalid_stored_or_default_mode_falls_through_the_chain() {
     let outputs = [monitor()];
     let missing = Selection {
         output: "HDMI-A-1",
-        mode: "800x600@60.00",
+        mode: "800x600@60",
     };
-    let cfg = config(None, Some("1024x768@60.00"));
+    let cfg = config(None, Some("1024x768@60"));
     let found = device(&outputs, &cfg, Some(missing)).unwrap();
     assert_eq!(
         found.mode.id.to_string(),
-        "1920x1080@60.00",
+        "1920x1080@60",
         "both are unknown: preferred"
     );
     let junk = Selection {
@@ -693,7 +836,31 @@ fn an_invalid_stored_or_default_mode_falls_through_the_chain() {
         mode: "not a mode",
     };
     let found = device(&outputs, &config(None, None), Some(junk)).unwrap();
-    assert_eq!(found.mode.id.to_string(), "1920x1080@60.00");
+    assert_eq!(found.mode.id.to_string(), "1920x1080@60");
+}
+
+#[test]
+fn a_stored_row_in_an_earlier_form_is_not_honoured() {
+    let outputs = [monitor()];
+    for mode in [
+        "1280x720@60.00",
+        "1280x720@59.94",
+        "1280x720@50i",
+        "1280x720@60.00i",
+    ] {
+        let stored = Selection {
+            output: "HDMI-A-1",
+            mode,
+        };
+        let found = device(&outputs, &config(None, None), Some(stored)).unwrap();
+        assert_eq!(found.mode.id.to_string(), "1920x1080@60", "{mode}");
+    }
+    let current = Selection {
+        output: "HDMI-A-1",
+        mode: "1280x720@60",
+    };
+    let found = device(&outputs, &config(None, None), Some(current)).unwrap();
+    assert_eq!(found.mode.id.to_string(), "1280x720@60");
 }
 
 #[test]
@@ -701,7 +868,7 @@ fn a_stored_mode_above_the_cap_is_not_valid() {
     let outputs = [monitor()];
     let stored = Selection {
         output: "HDMI-A-1",
-        mode: "3840x2160@30.00",
+        mode: "3840x2160@30",
     };
     let cfg = config(Some(size(1920, 1080)), None);
     assert_eq!(
@@ -710,7 +877,7 @@ fn a_stored_mode_above_the_cap_is_not_valid() {
             .mode
             .id
             .to_string(),
-        "1920x1080@60.00"
+        "1920x1080@60"
     );
 }
 
@@ -722,10 +889,10 @@ fn a_stored_mode_of_another_output_does_not_apply_to_the_fallback_output() {
     let outputs = [gone, monitor()];
     let selection = Selection {
         output: "DP-1",
-        mode: "1280x720@60.00",
+        mode: "1280x720@60",
     };
     let found = device(&outputs, &config(None, None), Some(selection)).unwrap();
-    assert_eq!(found.mode.id.to_string(), "1920x1080@60.00");
+    assert_eq!(found.mode.id.to_string(), "1920x1080@60");
 }
 
 #[test]
@@ -736,7 +903,7 @@ fn without_a_valid_preferred_mode_the_largest_by_area_and_then_refresh_wins() {
     let found = device(&outputs, &config(None, None), None).unwrap();
     assert_eq!(
         found.mode.id.to_string(),
-        "3840x2160@30.00",
+        "3840x2160@30",
         "area beats refresh"
     );
     let cfg = config(Some(size(1920, 1080)), None);
@@ -744,14 +911,14 @@ fn without_a_valid_preferred_mode_the_largest_by_area_and_then_refresh_wins() {
     let found = device(&outputs, &cfg, None).unwrap();
     assert_eq!(
         found.mode.id.to_string(),
-        "1920x1080@60.00",
+        "1920x1080@60",
         "refresh breaks the area tie"
     );
     let mut big_pref = monitor();
     big_pref.preferred = Some(mode(3840, 2160, 30_000));
     let outputs = [big_pref];
     let found = device(&outputs, &cfg, None).unwrap();
-    assert_eq!(found.mode.id.to_string(), "1920x1080@60.00");
+    assert_eq!(found.mode.id.to_string(), "1920x1080@60");
 }
 
 #[test]
@@ -760,15 +927,10 @@ fn the_largest_mode_fallback_keeps_the_first_of_equal_modes() {
         "HDMI-A-1",
         Some(0),
         None,
-        vec![
-            mode(1920, 1080, 60_000),
-            interlaced(1920, 1080, 60_000),
-            mode(1080, 1920, 60_000),
-        ],
+        vec![mode(1920, 1080, 60_000), mode(1080, 1920, 60_000)],
     );
     let outputs = [tie];
     let found = device(&outputs, &config(None, None), None).unwrap();
-    assert!(!found.mode.interlaced);
     assert_eq!((found.mode.width, found.mode.height), (1920, 1080));
 }
 
@@ -778,7 +940,7 @@ fn default_resolves_to_the_device_mode_whatever_the_engine_accepts() {
     let accept = Accept::from_sizes(Some(vec![size(1280, 720)])).unwrap();
     let answer = ask(&outputs, &config(None, None), None, "default", &accept).unwrap();
     assert_eq!(answer.reason, Reason::Default);
-    assert_eq!(answer_mode(&answer), "1920x1080@60.00");
+    assert_eq!(answer_mode(&answer), "1920x1080@60");
     assert_eq!(answer.output.name, "HDMI-A-1");
     assert_eq!(answer.output.card, CARD);
     assert_eq!(answer.output.index, 0);
@@ -791,27 +953,22 @@ fn an_exact_preference_is_honored_when_the_mode_is_valid() {
         &outputs,
         &config(None, None),
         None,
-        "1280x720@60.00",
+        "1280x720@60",
         &Accept::Any,
     )
     .unwrap();
     assert_eq!(answer.reason, Reason::Exact);
-    assert_eq!(answer_mode(&answer), "1280x720@60.00");
+    assert_eq!(answer_mode(&answer), "1280x720@60");
 }
 
 #[test]
 fn an_exact_preference_that_is_not_valid_falls_back_to_the_device_mode() {
     let outputs = [monitor()];
     let cfg = config(None, None);
-    for prefer in [
-        "1280x720@50.00",
-        "1280x720@60.00i",
-        "800x600@60.00",
-        "1920x1080@59.94",
-    ] {
+    for prefer in ["1280x720@50", "800x600@60", "1920x1080@75"] {
         let answer = ask(&outputs, &cfg, None, prefer, &Accept::Any).unwrap();
         assert_eq!(answer.reason, Reason::Fallback, "{prefer}");
-        assert_eq!(answer_mode(&answer), "1920x1080@60.00", "{prefer}");
+        assert_eq!(answer_mode(&answer), "1920x1080@60", "{prefer}");
     }
 }
 
@@ -819,16 +976,9 @@ fn an_exact_preference_that_is_not_valid_falls_back_to_the_device_mode() {
 fn an_exact_preference_the_engine_does_not_accept_falls_back() {
     let outputs = [monitor()];
     let accept = Accept::from_sizes(Some(vec![size(1920, 1080)])).unwrap();
-    let answer = ask(
-        &outputs,
-        &config(None, None),
-        None,
-        "1280x720@60.00",
-        &accept,
-    )
-    .unwrap();
+    let answer = ask(&outputs, &config(None, None), None, "1280x720@60", &accept).unwrap();
     assert_eq!(answer.reason, Reason::Fallback);
-    assert_eq!(answer_mode(&answer), "1920x1080@60.00");
+    assert_eq!(answer_mode(&answer), "1920x1080@60");
 }
 
 #[test]
@@ -837,15 +987,15 @@ fn max_picks_the_largest_valid_mode_within_the_limit() {
     let cfg = config(None, None);
     let answer = ask(&outputs, &cfg, None, "max:1280x720", &Accept::Any).unwrap();
     assert_eq!(answer.reason, Reason::Max);
-    assert_eq!(answer_mode(&answer), "1280x720@60.00");
+    assert_eq!(answer_mode(&answer), "1280x720@60");
     let answer = ask(&outputs, &cfg, None, "max:1919x1079", &Accept::Any).unwrap();
     assert_eq!(
         answer_mode(&answer),
-        "1280x720@60.00",
+        "1280x720@60",
         "both dimensions are limits"
     );
     let answer = ask(&outputs, &cfg, None, "max:4000x4000", &Accept::Any).unwrap();
-    assert_eq!(answer_mode(&answer), "3840x2160@30.00");
+    assert_eq!(answer_mode(&answer), "3840x2160@30");
 }
 
 #[test]
@@ -870,43 +1020,55 @@ fn max_prefers_the_device_refresh_then_the_nearest_then_the_highest() {
     };
     assert_eq!(
         run(mode(1280, 720, 60_000), "max:1920x1080"),
-        "1920x1080@60.00"
+        "1920x1080@60"
     );
     assert_eq!(
         run(mode(1920, 1080, 50_000), "max:1920x1080"),
-        "1920x1080@50.00"
+        "1920x1080@50"
     );
     assert_eq!(
         run(mode(1280, 720, 52_000), "max:1920x1080"),
-        "1920x1080@50.00"
+        "1920x1080@50"
     );
     assert_eq!(
         run(mode(1280, 720, 55_000), "max:1920x1080"),
-        "1920x1080@60.00"
+        "1920x1080@60"
     );
     assert_eq!(
         run(mode(1280, 720, 144_000), "max:1920x1080"),
-        "1920x1080@75.00"
+        "1920x1080@75"
     );
 }
 
 #[test]
-fn max_prefers_progressive_over_interlaced_at_the_same_size_and_refresh() {
-    let outputs = [output(
-        "HDMI-A-1",
-        Some(0),
-        Some(mode(1920, 1080, 50_000)),
-        vec![interlaced(1920, 1080, 50_000), mode(1920, 1080, 50_000)],
-    )];
-    let answer = ask(
-        &outputs,
-        &config(None, None),
-        None,
-        "max:1920x1080",
-        &Accept::Any,
-    )
-    .unwrap();
-    assert!(!answer.mode.interlaced);
+fn interlaced_modes_reach_neither_status_nor_resolve() {
+    let outputs = outputs_from_connectors(
+        CARD,
+        &[connector(
+            11,
+            1,
+            true,
+            vec![
+                raw(74_250, 1920, 1080, 2640, 1125, 1 << 4, true),
+                raw(148_500, 2560, 1440, 2720, 1481, 1 << 4, false),
+                raw(74_250, 1280, 720, 1650, 750, 0, false),
+            ],
+        )],
+    );
+    let status = build_status(outputs.clone(), &config(None, None), None, None);
+    let json = serde_json::to_value(&status).unwrap();
+    let valid: Vec<&str> = json["device"]["validModes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|mode| mode["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(valid, ["1280x720@60"]);
+    assert_eq!(json["device"]["mode"]["id"], "1280x720@60");
+    for prefer in ["max:2560x1440", "1920x1080@50", "1920x1080@60", "default"] {
+        let answer = ask(&outputs, &config(None, None), None, prefer, &Accept::Any).unwrap();
+        assert_eq!(answer_mode(&answer), "1280x720@60", "{prefer}");
+    }
 }
 
 #[test]
@@ -921,7 +1083,7 @@ fn max_with_no_mode_inside_the_limit_falls_back_to_the_device_mode() {
     )
     .unwrap();
     assert_eq!(answer.reason, Reason::Fallback);
-    assert_eq!(answer_mode(&answer), "1920x1080@60.00");
+    assert_eq!(answer_mode(&answer), "1920x1080@60");
 }
 
 #[test]
@@ -937,7 +1099,7 @@ fn accept_narrows_the_candidates_of_max() {
     )
     .unwrap();
     assert_eq!(answer.reason, Reason::Max);
-    assert_eq!(answer_mode(&answer), "1280x720@60.00");
+    assert_eq!(answer_mode(&answer), "1280x720@60");
     let accept = Accept::from_sizes(Some(vec![size(1024, 768)])).unwrap();
     let answer = ask(
         &outputs,
@@ -955,7 +1117,7 @@ fn resolution_uses_the_stored_selection() {
     let outputs = [monitor()];
     let selection = Selection {
         output: "HDMI-A-1",
-        mode: "1280x720@60.00",
+        mode: "1280x720@60",
     };
     let answer = ask(
         &outputs,
@@ -965,7 +1127,7 @@ fn resolution_uses_the_stored_selection() {
         &Accept::Any,
     )
     .unwrap();
-    assert_eq!(answer_mode(&answer), "1280x720@60.00");
+    assert_eq!(answer_mode(&answer), "1280x720@60");
 }
 
 fn stored(mode: &str) -> StoredDisplay {
@@ -997,31 +1159,31 @@ fn status_without_stored_or_pending_state_reports_null_for_both() {
     assert!(json["problem"].is_null());
     assert_eq!(json["device"]["output"]["name"], "HDMI-A-1");
     assert_eq!(json["device"]["output"]["index"], 0);
-    assert_eq!(json["device"]["mode"]["id"], "1920x1080@60.00");
+    assert_eq!(json["device"]["mode"]["id"], "1920x1080@60");
     assert_eq!(json["device"]["mode"]["refreshMilliHz"], 60000);
     assert_eq!(json["device"]["validModes"].as_array().unwrap().len(), 5);
     assert_eq!(json["outputs"][0]["modes"][1]["interlaced"], false);
-    assert_eq!(json["outputs"][0]["preferred"]["id"], "1920x1080@60.00");
+    assert_eq!(json["outputs"][0]["preferred"]["id"], "1920x1080@60");
 }
 
 #[test]
 fn status_reports_the_stored_selection_and_the_pending_candidate_wins() {
-    let cfg = config(Some(size(1920, 1080)), Some("1920x1080@50.00"));
-    let only_stored = build_status(vec![monitor()], &cfg, Some(stored("1280x720@60.00")), None);
+    let cfg = config(Some(size(1920, 1080)), Some("1920x1080@50"));
+    let only_stored = build_status(vec![monitor()], &cfg, Some(stored("1280x720@60")), None);
     assert_eq!(
         only_stored.device.as_ref().unwrap().mode.id.to_string(),
-        "1280x720@60.00"
+        "1280x720@60"
     );
-    assert_eq!(only_stored.stored.as_ref().unwrap().mode, "1280x720@60.00");
+    assert_eq!(only_stored.stored.as_ref().unwrap().mode, "1280x720@60");
     let both = build_status(
         vec![monitor()],
         &cfg,
-        Some(stored("1280x720@60.00")),
-        Some(pending("720x480@60.00")),
+        Some(stored("1280x720@60")),
+        Some(pending("720x480@60")),
     );
     assert_eq!(
         both.device.as_ref().unwrap().mode.id.to_string(),
-        "720x480@60.00"
+        "720x480@60"
     );
     let json = serde_json::to_value(&both).unwrap();
     assert_eq!(json["pending"]["remainingMs"], 7500);
@@ -1030,7 +1192,7 @@ fn status_reports_the_stored_selection_and_the_pending_candidate_wins() {
         "11111111-1111-4111-8111-111111111111"
     );
     assert_eq!(json["cap"]["width"], 1920);
-    assert_eq!(json["defaultMode"], "1920x1080@50.00");
+    assert_eq!(json["defaultMode"], "1920x1080@50");
 }
 
 #[test]
@@ -1052,8 +1214,8 @@ fn status_round_trips_through_json_for_the_clients() {
     let status = build_status(
         vec![monitor(), dp_output()],
         &config(Some(size(1920, 1080)), None),
-        Some(stored("1280x720@60.00")),
-        Some(pending("720x480@60.00")),
+        Some(stored("1280x720@60")),
+        Some(pending("720x480@60")),
     );
     let text = serde_json::to_string(&status).unwrap();
     let back: DisplayStatus = serde_json::from_str(&text).unwrap();
@@ -1078,9 +1240,9 @@ fn the_live_service_answers_from_its_source_and_configuration() {
         FakeDrm(Ok(vec![monitor()])),
     );
     let status = live.status().unwrap();
-    assert_eq!(status.device.unwrap().mode.id.to_string(), "1280x720@60.00");
+    assert_eq!(status.device.unwrap().mode.id.to_string(), "1280x720@60");
     let answer = live.resolve(Preference::Default, &Accept::Any).unwrap();
-    assert_eq!(answer.mode.id.to_string(), "1280x720@60.00");
+    assert_eq!(answer.mode.id.to_string(), "1280x720@60");
     let none = fakes::live(DisplayConfig::default(), FakeDrm(Ok(vec![])));
     assert_eq!(
         none.resolve(Preference::Default, &Accept::Any)

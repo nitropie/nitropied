@@ -152,9 +152,9 @@ COMMANDS:
 
 DISPLAY PREFERENCES:
     default                      The device mode.
-    WxH@R[i]                     An exact mode id, for example 1920x1080@59.94
-                                 or 1920x1080@50.00i (R in Hz with two decimals,
-                                 i for interlaced).
+    WxH@R                        An exact mode id, for example 1920x1080@60
+                                 (R in whole hertz; 59.94 Hz is @60). Interlaced
+                                 modes are never offered.
     max:WxH                      The largest valid mode within WxH.
     A preference that is not valid on the current display resolves to the
     device mode (reason 'fallback'). '--accept any' (the default) allows every
@@ -181,7 +181,7 @@ OPTIONS:
     --accept <any|WxH[,WxH...]>  The sizes the caller can use. Only valid for
                                  'display resolve'.
     --output <name>              The output of 'display apply'.
-    --mode <WxH@R[i]>            The mode id of 'display apply'.
+    --mode <WxH@R>            The mode id of 'display apply'.
     --json                       Same as '--format json'.
     --passphrase-stdin           Read the Wi-Fi passphrase from stdin. Only
                                  valid for 'wifi connect'; a passphrase cannot

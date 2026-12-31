@@ -132,25 +132,21 @@ fn convert_mode(raw: &RawMode) -> Option<Mode> {
     if raw.hdisplay == 0 || raw.vdisplay == 0 {
         return None;
     }
-    let interlaced = raw.flags & DRM_MODE_FLAG_INTERLACE != 0;
+    if raw.flags & DRM_MODE_FLAG_INTERLACE != 0 {
+        return None;
+    }
     let refresh = refresh_milli_hz(
         raw.clock,
         raw.htotal,
         raw.vtotal,
         raw.vscan,
-        interlaced,
         raw.flags & DRM_MODE_FLAG_DBLSCAN != 0,
     )?;
-    Some(Mode::new(
-        u32::from(raw.hdisplay),
-        u32::from(raw.vdisplay),
-        refresh,
-        interlaced,
-    ))
+    Mode::new(u32::from(raw.hdisplay), u32::from(raw.vdisplay), refresh)
 }
 
-/// Converts the connectors of one card, in kernel order. Timings that describe
-/// no signal are dropped; of modes with the same canonical id the first in DRM
+/// Converts the connectors of one card, in kernel order. Interlaced modes and
+/// timings that describe no signal are dropped; of modes with the same canonical id the first in DRM
 /// order is kept, and `preferred` is the kept mode with the id of the first
 /// mode the kernel flags as preferred.
 pub(super) fn outputs_from_connectors(card: &str, connectors: &[RawConnector]) -> Vec<Output> {

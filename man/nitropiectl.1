@@ -154,9 +154,10 @@ the complete \fBdisplay\-status\fR payload is printed. Any profile may read it.
 Resolve a preference to one output and mode, as an emulator launch would. The
 command is read\-only; nitropied alone resolves modes and never applies one.
 \fIPREFERENCE\fR is \fBdefault\fR, an exact canonical mode id such as
-\fB1920x1080@59.94\fR (hertz with two decimals, \fBi\fR suffix for
-interlaced) or \fBmax:\fIWxH\fR. A preference that is not valid on the
-current display resolves to the device mode with the reason \fBfallback\fR.
+\fB1920x1080@60\fR (the refresh rate in whole hertz, rounded half up, so
+59.94 Hz is \fB@60\fR; two\-decimal and interlaced forms are refused, and
+interlaced modes are never offered) or \fBmax:\fIWxH\fR. A preference that
+is not valid on the current display resolves to the device mode with the reason \fBfallback\fR.
 .TP
 .B display apply \-\-output \fINAME\fR \-\-mode \fIMODE\fR
 Try a mode on a connected output. nitropied checks the choice against the live

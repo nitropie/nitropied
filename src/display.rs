@@ -93,67 +93,35 @@ fn canonical_u32(text: &str) -> Option<u32> {
     text.parse().ok()
 }
 
-/// A canonical mode id: `WxH@R` with `R` in Hz to two decimals and an `i`
-/// suffix for interlaced modes, such as `1920x1080@59.94` or
-/// `1920x1080@50.00i`.
+/// A canonical mode id: `WxH@R` with `R` the refresh rate in whole hertz,
+/// such as `1920x1080@60`. A rate of 59.94 Hz is `@60`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ModeId {
     pub size: Size,
-    /// The refresh rate in hundredths of a hertz.
-    pub centi_hz: u32,
-    pub interlaced: bool,
+    /// The refresh rate in whole hertz, at least 1.
+    pub hz: u32,
 }
 
 impl ModeId {
     pub fn parse(text: &str) -> Result<Self, Refusal> {
         let bad = || {
             Refusal(format!(
-                "{text:?} is not a canonical mode id (WxH@R with two decimals, an i suffix for interlaced)"
+                "{text:?} is not a canonical mode id (WxH@R with R in whole hertz, such as 1920x1080@60; \
+                 two-decimal rates and interlaced modes are not supported)"
             ))
         };
         let (size, rate) = text.split_once('@').ok_or_else(bad)?;
-        let (rate, interlaced) = match rate.strip_suffix('i') {
-            Some(rate) => (rate, true),
-            None => (rate, false),
-        };
-        let (whole, fraction) = rate.split_once('.').ok_or_else(bad)?;
-        if fraction.len() != 2 {
-            return Err(bad());
-        }
-        let centi_hz = canonical_u32(whole)
-            .and_then(|whole| whole.checked_mul(100))
-            .and_then(|whole| whole.checked_add(canonical_fraction(fraction)?))
-            .ok_or_else(bad)?;
-        if centi_hz == 0 {
-            return Err(bad());
-        }
+        let hz = canonical_u32(rate).filter(|hz| *hz > 0).ok_or_else(bad)?;
         Ok(Self {
             size: Size::parse(size).map_err(|_| bad())?,
-            centi_hz,
-            interlaced,
+            hz,
         })
-    }
-}
-
-/// Two decimal digits (leading zeros allowed) as hundredths.
-fn canonical_fraction(fraction: &str) -> Option<u32> {
-    if fraction.bytes().all(|byte| byte.is_ascii_digit()) {
-        fraction.parse().ok()
-    } else {
-        None
     }
 }
 
 impl fmt::Display for ModeId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "{}@{}.{:02}{}",
-            self.size,
-            self.centi_hz / 100,
-            self.centi_hz % 100,
-            if self.interlaced { "i" } else { "" }
-        )
+        write!(f, "{}@{}", self.size, self.hz)
     }
 }
 
@@ -170,30 +138,41 @@ impl<'de> Deserialize<'de> for ModeId {
     }
 }
 
-/// One video mode of an output.
+/// One video mode of an output. Only progressive modes exist.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Mode {
     pub id: ModeId,
     pub width: u32,
     pub height: u32,
+    /// The refresh rate in whole hertz, rounded half up from
+    /// `refresh_milli_hz`; the number in `id`.
+    pub refresh_hz: u32,
     pub refresh_milli_hz: u32,
+    /// Always false: interlaced modes are never offered. The field stays so
+    /// clients written for the earlier answers keep parsing.
     pub interlaced: bool,
 }
 
 impl Mode {
-    pub fn new(width: u32, height: u32, refresh_milli_hz: u32, interlaced: bool) -> Self {
-        Self {
+    /// `None` when the rate rounds to 0 Hz or a dimension is 0, so no
+    /// canonical id exists.
+    pub fn new(width: u32, height: u32, refresh_milli_hz: u32) -> Option<Self> {
+        let refresh_hz = rounded_hz(refresh_milli_hz);
+        if width == 0 || height == 0 || refresh_hz == 0 {
+            return None;
+        }
+        Some(Self {
             id: ModeId {
                 size: Size { width, height },
-                centi_hz: refresh_milli_hz.saturating_add(5) / 10,
-                interlaced,
+                hz: refresh_hz,
             },
             width,
             height,
+            refresh_hz,
             refresh_milli_hz,
-            interlaced,
-        }
+            interlaced: false,
+        })
     }
 
     pub fn size(&self) -> Size {
@@ -201,23 +180,23 @@ impl Mode {
     }
 }
 
-/// The refresh rate in milli-hertz from DRM timings, the way the kernel's
-/// `drm_mode_vrefresh` derives it: interlaced modes report the field rate and
-/// double-scan and `vscan` divide the frame rate. `None` for timings that
-/// describe no signal.
+/// Whole hertz from milli-hertz, rounded half up: 59940 is 60, 59499 is 59.
+fn rounded_hz(refresh_milli_hz: u32) -> u32 {
+    ((u64::from(refresh_milli_hz) + 500) / 1000) as u32
+}
+
+/// The refresh rate in milli-hertz of progressive DRM timings, the way the
+/// kernel's `drm_mode_vrefresh` derives it: double-scan and `vscan` divide the
+/// frame rate. `None` for timings that describe no signal.
 pub fn refresh_milli_hz(
     clock_khz: u32,
     htotal: u16,
     vtotal: u16,
     vscan: u16,
-    interlaced: bool,
     double_scan: bool,
 ) -> Option<u32> {
-    let mut numerator = u64::from(clock_khz) * 1_000_000;
+    let numerator = u64::from(clock_khz) * 1_000_000;
     let mut denominator = u64::from(htotal) * u64::from(vtotal);
-    if interlaced {
-        numerator *= 2;
-    }
     if double_scan {
         denominator *= 2;
     }
@@ -268,7 +247,7 @@ impl Preference {
         }
         ModeId::parse(text).map(Preference::Exact).map_err(|_| {
             Refusal(format!(
-                "{text:?} is not a display preference; expected default, WxH@R[i] or max:WxH"
+                "{text:?} is not a display preference; expected default, WxH@R (R in whole hertz) or max:WxH"
             ))
         })
     }

@@ -233,7 +233,7 @@ fn status_returns_the_documented_fields() {
     ] {
         assert!(result.get(key).is_some(), "status lacks {key}");
     }
-    assert_eq!(result["device"]["mode"]["id"], "1920x1080@60.00");
+    assert_eq!(result["device"]["mode"]["id"], "1920x1080@60");
     assert!(result["stored"].is_null());
     assert!(result["pending"].is_null());
 }
@@ -250,7 +250,7 @@ fn resolve_returns_output_mode_and_reason() {
     assert_eq!(response.status, Status::Ok, "{response:?}");
     let result = response.result.expect("result");
     assert_eq!(result["reason"], "max");
-    assert_eq!(result["mode"]["id"], "1280x720@60.00");
+    assert_eq!(result["mode"]["id"], "1280x720@60");
     assert_eq!(result["output"]["name"], "HDMI-A-1");
     assert_eq!(result["output"]["card"], crate::display::fakes::CARD);
     assert_eq!(result["output"]["index"], 0);
@@ -270,7 +270,7 @@ fn resolve_honors_the_accept_list() {
         &resolve_request(Some("max:1920x1080"), accept),
     );
     let result = response.result.expect("result");
-    assert_eq!(result["mode"]["id"], "720x480@60.00");
+    assert_eq!(result["mode"]["id"], "720x480@60");
 }
 
 #[test]
@@ -373,7 +373,7 @@ fn change_request(action: &str, source: &str) -> RpcRequest {
     request.session_nonce = Some(SUBSCRIBE_NONCE.to_string());
     if action == "display-apply" {
         request.payload.output = Some("HDMI-A-1".to_string());
-        request.payload.mode = Some("1280x720@60.00".to_string());
+        request.payload.mode = Some("1280x720@60".to_string());
     }
     request
 }
@@ -401,13 +401,13 @@ fn an_admin_applies_confirms_and_the_actor_is_recorded() {
 
     let applied = reply_result(&serve("display-apply"));
     assert_eq!(applied["pending"]["output"], "HDMI-A-1");
-    assert_eq!(applied["pending"]["mode"], "1280x720@60.00");
-    assert_eq!(applied["device"]["mode"]["id"], "1280x720@60.00");
+    assert_eq!(applied["pending"]["mode"], "1280x720@60");
+    assert_eq!(applied["device"]["mode"]["id"], "1280x720@60");
     assert!(applied["stored"].is_null());
 
     let confirmed = reply_result(&serve("display-confirm"));
     assert!(confirmed["pending"].is_null());
-    assert_eq!(confirmed["stored"]["mode"], "1280x720@60.00");
+    assert_eq!(confirmed["stored"]["mode"], "1280x720@60");
     assert_eq!(confirmed["stored"]["updatedBy"], DS_ADMIN);
     assert_eq!(confirmed["stored"]["updatedAt"], "2026-01-01T00:00:00Z");
 
@@ -498,7 +498,7 @@ fn apply_needs_an_output_and_a_mode_and_surfaces_validation_refusals() {
     let mut unknown = change_request("display-apply", DS_ADMIN);
     unknown.payload.output = Some("DP-9".to_string());
     let mut missing_mode = change_request("display-apply", DS_ADMIN);
-    missing_mode.payload.mode = Some("1024x768@60.00".to_string());
+    missing_mode.payload.mode = Some("1024x768@60".to_string());
     for (request, needle) in [
         (no_output, "needs an output"),
         (no_mode, "needs a mode"),
@@ -544,7 +544,7 @@ fn a_pending_change_is_what_status_and_resolve_report() {
         &change_request("display-apply", DS_ADMIN),
     ));
     let status = reply_result(&serve(&display, 0, 1, &live, &request("display-status")));
-    assert_eq!(status["pending"]["mode"], "1280x720@60.00");
+    assert_eq!(status["pending"]["mode"], "1280x720@60");
     assert!(status["pending"]["remainingMs"].as_u64().unwrap() > 0);
     let answer = reply_result(&serve(
         &display,
@@ -553,5 +553,5 @@ fn a_pending_change_is_what_status_and_resolve_report() {
         &live,
         &resolve_request(Some("default"), None),
     ));
-    assert_eq!(answer["mode"]["id"], "1280x720@60.00");
+    assert_eq!(answer["mode"]["id"], "1280x720@60");
 }

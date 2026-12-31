@@ -23,7 +23,7 @@ fn a_fresh_database_has_no_display_selection() {
 fn a_saved_selection_round_trips_through_a_reopened_database() {
     let root = scratch("display-roundtrip");
     let path = create_empty(&root);
-    let selection = stored("HDMI-A-1", "1920x1080@60.00", "operator");
+    let selection = stored("HDMI-A-1", "1920x1080@60", "operator");
     DeviceDisplayStore::new(path.clone())
         .save(&selection)
         .unwrap();
@@ -40,9 +40,9 @@ fn saving_again_replaces_the_single_row() {
     let path = create_empty(&root);
     let store = DeviceDisplayStore::new(path.clone());
     store
-        .save(&stored("HDMI-A-1", "1920x1080@60.00", "operator"))
+        .save(&stored("HDMI-A-1", "1920x1080@60", "operator"))
         .unwrap();
-    let second = stored("HDMI-A-2", "1280x720@50.00", "admin-1");
+    let second = stored("HDMI-A-2", "1280x720@50", "admin-1");
     store.save(&second).unwrap();
     assert_eq!(store.load().unwrap(), Some(second));
     let rows: i64 = raw(&path)
@@ -73,7 +73,7 @@ fn an_unreadable_database_is_an_error_not_an_empty_selection() {
     let store = DeviceDisplayStore::new(root.join("absent").join("device.db"));
     assert!(store.load().is_err());
     assert!(store
-        .save(&stored("HDMI-A-1", "1920x1080@60.00", "operator"))
+        .save(&stored("HDMI-A-1", "1920x1080@60", "operator"))
         .is_err());
     let _ = std::fs::remove_dir_all(&root);
 }

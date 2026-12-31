@@ -168,7 +168,7 @@ pub(super) fn device<'a>(
         .and_then(|mode| find(&valid, mode.id));
     let largest = || {
         best_by(valid.iter().copied(), |mode| {
-            (mode.size().area(), mode.refresh_milli_hz)
+            (mode.size().area(), mode.refresh_hz)
         })
     };
     let mode = stored
@@ -211,9 +211,9 @@ pub(super) fn validate_selection(
 
 /// The `max:WxH` choice: the largest candidate within the limit, then the
 /// refresh rate closest to the device mode's (ties go to the higher rate),
-/// then progressive before interlaced, then DRM order.
+/// then DRM order.
 fn resolve_max<'a>(candidates: &[&'a Mode], limit: Size, device: &Mode) -> Option<&'a Mode> {
-    let target = i64::from(device.refresh_milli_hz);
+    let target = i64::from(device.refresh_hz);
     best_by(
         candidates
             .iter()
@@ -223,9 +223,8 @@ fn resolve_max<'a>(candidates: &[&'a Mode], limit: Size, device: &Mode) -> Optio
             (
                 mode.size().area(),
                 mode.width,
-                std::cmp::Reverse((i64::from(mode.refresh_milli_hz) - target).abs()),
-                mode.refresh_milli_hz,
-                !mode.interlaced,
+                std::cmp::Reverse((i64::from(mode.refresh_hz) - target).abs()),
+                mode.refresh_hz,
             )
         },
     )
