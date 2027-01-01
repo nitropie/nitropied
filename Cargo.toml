@@ -25,12 +25,12 @@ serde_json = "1"
 sha2 = { version = "0.10", default-features = false }
 subtle = { version = "2", default-features = false }
 tokio = { version = "1", features = ["rt", "sync", "time", "macros", "net"] }
-zbus = { version = "5", default-features = false, features = ["tokio"] }
+zbus = { version = "6", default-features = false, features = ["tokio"] }
 
 [dev-dependencies]
 # The fake BlueZ service in the integration tests is a blocking D-Bus
 # connection; enabling it adds nothing to the daemon build.
-zbus = { version = "5", default-features = false, features = ["tokio", "blocking-api"] }
+zbus = { version = "6", default-features = false, features = ["tokio", "blocking-api"] }
 
 [features]
 check-fixtures = []
